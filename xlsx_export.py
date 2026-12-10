@@ -33,6 +33,7 @@ __all__ = ["COLUMN_WIDTHS", "dataframe_to_xlsx"]
 
 COLUMN_WIDTHS: dict[str, int] = {
     "phone": 16, "resume_link": 38, "num_projects": 13, "project_names": 42,
+    "num_experience": 15, "experience_summary": 55,
     "tech_skills": 45, "tech_projects": 45, "tech_experience": 40, "tech_internships": 32,
     "tech_certifications": 32, "tech_achievements": 32,
     "github_profile": 34, "repos_count": 13, "github_tech_stack": 50, "project_categories": 34,
@@ -60,7 +61,7 @@ COLUMN_WIDTHS: dict[str, int] = {
     "github_deferred_repository_names": 54,
 }
 DEFAULT_WIDTH = 30
-NUMERIC_COLUMNS = frozenset({"num_projects", "repos_count", "technology_match_percentage",
+NUMERIC_COLUMNS = frozenset({"num_projects", "num_experience", "repos_count", "technology_match_percentage",
                              "evidence_score", "matched_mandatory_groups", "total_mandatory_groups",
                              "total_projects", "matching_projects_count"})
 NUMERIC_COLUMNS = NUMERIC_COLUMNS | {"recent_repositories_count", "active_repositories_count",

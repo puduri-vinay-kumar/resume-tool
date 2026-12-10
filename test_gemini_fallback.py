@@ -21,15 +21,19 @@ TRACKER = [{"name": "Expense Tracker", "description": "", "technologies": [], "d
 
 
 class FakeGemini:
-    def __init__(self, *, projects=None, pdf_text="", error=None):
+    def __init__(self, *, projects=None, experience=None, pdf_text="", error=None):
         self.projects, self.pdf_text, self.error, self.calls = projects or [], pdf_text, error, 0
+        self.experience = experience
 
     # recover_projects / read_pdf_text call generate_json
     def generate_json(self, parts, schema):
         self.calls += 1
         if self.error:
             raise GeminiError(self.error)
-        return {"projects": self.projects} if "projects" in schema["properties"] else {"text": self.pdf_text}
+        if "projects" not in schema["properties"]:
+            return {"text": self.pdf_text}
+        answer = {"projects": self.projects}
+        return answer if self.experience is None else {**answer, "experience": self.experience}
 
 
 def run(text, gemini, kind="txt", **patches):
@@ -114,6 +118,41 @@ class ProjectRecoveryTests(unittest.TestCase):
         item = run(NO_PROJECT_SECTION + "Nxt Trendz clone built in React.\n", fake)
         self.assertEqual(item.row["num_projects"], 0)
         self.assertEqual(item.row["internal_projects"], "Nxt Trendz")
+
+
+JOBS = ("SKILLS\nPython\nEXPERIENCE\nPython Developer Intern\nAcme Labs\nJan 2025 - Jun 2025\n"
+        "- Built APIs using Django and PostgreSQL.\n")
+
+
+def job(**changes):
+    return {"role": "Python Developer Intern", "company": "Acme Labs", "is_internship": True,
+            "dates": "Jan 2025 - Jun 2025", "description": "Built APIs using Django and PostgreSQL.",
+            "technologies": ["Django", "PostgreSQL", "Kubernetes"], **changes}
+
+
+class ExperienceTests(unittest.TestCase):
+    def test_experience_comes_from_the_same_call_and_is_verified(self):
+        fake = FakeGemini(experience=[job(), job(role="Chief Wizard", company="Imaginary Corp")])
+        row = run(JOBS, fake).row
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(row["num_experience"], 1)                      # the invented one was dropped
+        self.assertEqual(row["experience_summary"],
+                         "Python Developer Intern at Acme Labs (Jan 2025 - Jun 2025) [internship]")
+        entry = json.loads(row["internship_evidence_details"])["experiences"][0]
+        self.assertEqual((entry["start_date"], entry["end_date"]), ("2025-01", "2025-06"))
+        self.assertEqual(set(entry["technologies"]), {"Python", "Django", "PostgreSQL"})   # no Kubernetes: not in the resume
+        self.assertTrue({"Django", "PostgreSQL"} <= set(row["tech_internships"].split("; ")))
+        self.assertEqual(json.loads(row["experience_evidence_details"])["experiences"], [])
+
+    def test_an_empty_list_means_no_experience(self):
+        self.assertEqual(run(JOBS, FakeGemini(experience=[])).row["num_experience"], 0)
+
+    def test_the_rule_result_is_kept_without_a_usable_answer(self):
+        rules = run(JOBS, None).row
+        self.assertEqual(rules["num_experience"], 1)
+        for fake in (FakeGemini(error="HTTP 503 after 3 attempts"), FakeGemini(),
+                     FakeGemini(experience=[job(role="Chief Wizard", company="Imaginary Corp")])):
+            self.assertEqual(run(JOBS, fake).row["experience_summary"], rules["experience_summary"])
 
 
 class UnreadablePdfTests(unittest.TestCase):

@@ -135,7 +135,7 @@ TECH_COLUMNS = [f"tech_{k}" for k in TECH_SECTION_KEYS]
 # internal_projects: resume projects assigned by the training company, removed from every project/technology column
 # gemini_assist: "text" and/or "projects" when the optional Gemini fallback helped with this resume (empty otherwise)
 PROJECT_COLUMNS = ["projects_summary", "unrecognized_technologies", "inferred_technologies", "internal_projects",
-                   "gemini_assist"]
+                   "gemini_assist", "num_experience", "experience_summary"]
 EVIDENCE_COLUMNS = [
     "github_evidence_details", "verified_project_repositories", "project_repo_match_confidence",
     "experience_evidence_details", "internship_evidence_details", "recent_repositories_count",
@@ -158,7 +158,7 @@ ALL_COLUMNS = (BASE_COLUMNS + SECTION_KEYS + TECH_COLUMNS + PROJECT_COLUMNS + GI
 
 # The columns of the downloadable output.csv, in this order.
 OUTPUT_COLUMNS = [
-    "phone", "resume_link", "num_projects", "project_names",
+    "phone", "resume_link", "num_projects", "project_names", "num_experience", "experience_summary",
     "tech_skills", "tech_projects", "tech_experience", "tech_internships",
     "tech_certifications", "tech_achievements",
     "github_profile", "repos_count", "github_tech_stack", "project_categories",
@@ -762,21 +762,72 @@ def _gemini_pdf_text(gemini, data: bytes, warnings: list[str], row: dict) -> str
     return text
 
 
+def fill_experience_columns(row: dict) -> None:
+    """num_experience and experience_summary (one "Role at Company (dates)" per job or internship), from the
+    experience / internship detail columns."""
+    lines = []
+    for column in ("experience_evidence_details", "internship_evidence_details"):
+        try:
+            entries = json.loads(row.get(column) or "{}").get("experiences", [])
+        except (ValueError, AttributeError):
+            entries = []
+        for entry in entries:
+            title = " at ".join(filter(None, [entry.get("role"), entry.get("company")]))
+            dates = entry.get("dates") or " - ".join(filter(None, [entry.get("start_date"), entry.get("end_date")]))
+            if title:
+                kind = " [internship]" if column.startswith("internship") else ""
+                lines.append(title + (f" ({dates})" if dates else "") + kind)
+    row["num_experience"] = len(lines)
+    row["experience_summary"] = "; ".join(lines)
+
+
+def _apply_gemini_experience(row: dict, found: list[dict], matcher: TechnologyMatcher, in_resume: set[str]) -> None:
+    """Replace the rule-based job and internship details with Gemini's; add their technologies to the columns that
+    filters and ranking read."""
+    for section, column, internship in (("experience", "experience_evidence_details", False),
+                                        ("internships", "internship_evidence_details", True)):
+        entries = []
+        for item in (e for e in found if e["is_internship"] is internship):
+            blob = "\n".join([item["role"], item["description"], ", ".join(item["technologies"])])
+            evidence = {m.name: m.evidence for m in matcher.find_all(blob) if m.name in in_resume}
+            start, end = experience_extractor.parse_dates(item["dates"])
+            entries.append({
+                "company": item["company"] or None, "role": item["role"] or None, "start_date": start,
+                "end_date": end, "dates": item["dates"], "description": item["description"],
+                "technologies": list(evidence),
+                "evidence": [{"technology": t, "sentence": s, "strength": "medium"} for t, s in evidence.items()],
+                "attribution_confidence": "medium",
+            })
+        row[column] = json.dumps({"experiences": entries, "section": section, "warnings": [],
+                                  "attribution_status": "available" if entries else "empty"}, ensure_ascii=False)
+        row[f"tech_{section}"] = "; ".join(_unique(
+            [*filter(None, str(row.get(f"tech_{section}", "")).split("; ")),
+             *(t for e in entries for t in e["technologies"])]))
+    # the rule-based doubts describe entries that have been replaced
+    row["evidence_review_flags"] = "; ".join(
+        f for f in str(row.get("evidence_review_flags", "")).split("; ")
+        if f and f != "No reliable job boundaries" and not f.endswith("company or date unavailable"))
+    fill_experience_columns(row)
+
+
 def _gemini_projects(gemini, text: str, row: dict, previous: ProjectExtractionResult | None,
                      matcher: TechnologyMatcher) -> ProjectExtractionResult | None:
     """Projects as listed by Gemini, replacing the rule-based ``previous`` result; ``previous`` if the call fails.
+    The same call lists jobs and internships, which replace the rule-based experience columns of ``row``.
 
-    Gemini only names and describes projects (each must appear in ``text``); technologies come from the local
+    Gemini only names and describes them (each must appear in ``text``); technologies come from the local
     dictionary matcher and must also be found in the resume. Results are tagged ``gemini``.
     """
     try:
-        found = gemini_fallback.recover_projects(gemini, text)
+        answer = gemini_fallback.recover_resume(gemini, text)
     except gemini_fallback.GeminiError as exc:
         row["warnings"] = "; ".join(filter(None, [row["warnings"], f"gemini:projects_failed ({exc})"]))
         return previous
     in_resume = {m.name for m in matcher.find_all(text)}
+    if answer["experience"] is not None:
+        _apply_gemini_experience(row, answer["experience"], matcher, in_resume)
     projects, removed = [], []
-    for item in found:
+    for item in answer["projects"]:
         if internal_projects.find_internal(item["name"]):
             removed.append(item["name"])
             continue
@@ -956,9 +1007,6 @@ def process_resume(
                 row["status"], row["error_stage"] = "partial", "projects"
                 row["error"] = f"{type(e).__name__}: {str(e)[:150]}"
                 project_result = None
-            # Gemini, when switched on, lists the projects; the rule-based result above is the fallback if it fails.
-            if gemini is not None and text.strip():
-                project_result = _gemini_projects(gemini, text, row, project_result, matcher or extractor.matcher)
         if matcher is not None:
             for section_key, column in (("experience", "experience_evidence_details"),
                                         ("internships", "internship_evidence_details")):
@@ -971,6 +1019,10 @@ def process_resume(
                 except Exception as exc:
                     row["evidence_review_flags"] = "; ".join(filter(None, [row["evidence_review_flags"],
                                                   f"{section_key} attribution unavailable: {exc}"]))
+            fill_experience_columns(row)
+        # Gemini, when switched on, lists projects and experience; the rule-based results above are the fallback.
+        if extractor is not None and gemini is not None and text.strip():
+            project_result = _gemini_projects(gemini, text, row, project_result, matcher or extractor.matcher)
     except ResumeError as e:
         row["error_stage"], row["error"] = e.stage, str(e)
     except Exception as e:  # defensive: one bad file must not kill the batch
@@ -1944,7 +1996,7 @@ def main() -> None:
         )
         gemini_client = gemini_fallback.from_environment(st.secrets)
         use_gemini = st.checkbox(
-            "Use Gemini to find projects (and read unreadable PDFs)", value=gemini_client is not None,
+            "Use Gemini to find projects and experience (and read unreadable PDFs)", value=gemini_client is not None,
             disabled=gemini_client is None,
             help="More accurate project names and counts. Every resume's text is sent to Gemini with phone numbers, "
                  "emails and LinkedIn links removed (unreadable PDFs are sent as files). Use a paid API key. If a call "

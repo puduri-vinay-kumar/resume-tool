@@ -2,11 +2,12 @@
 
 When it is on, Gemini is used for two things:
 
-* **Project extraction**, for every resume: Gemini lists the projects written in the resume, which copes with layouts
-  the rules split wrongly. Phone numbers, email addresses and LinkedIn links are removed from the text before it is
-  sent. Every returned project must be traceable to the resume text (its name has to appear there); technologies are
-  identified by the local dictionary matcher, never taken from the model. Results are tagged ``gemini``. If the call
-  fails, the rule-based projects are kept.
+* **Project and experience extraction**, for every resume: one call in which Gemini lists the projects, jobs and
+  internships written in the resume, which copes with layouts the rules split wrongly. Phone numbers, email addresses
+  and LinkedIn links are removed from the text before it is sent. Everything returned must be traceable to the resume
+  text (a project's name, or a job's company or role, has to appear there); technologies are identified by the local
+  dictionary matcher, never taken from the model. Results are tagged ``gemini``. If the call fails, the rule-based
+  results are kept.
 * **Unreadable PDFs** (no text layer and OCR missing/failed): Gemini reads the PDF file and returns its text; the
   normal pipeline then runs on that text. The file is sent as it is (it cannot be redacted).
 
@@ -33,8 +34,8 @@ from typing import Any
 
 import requests
 
-__all__ = ["GeminiClient", "GeminiError", "from_environment", "locate", "recover_projects", "read_pdf_text", "redact",
-           "review_candidate"]
+__all__ = ["GeminiClient", "GeminiError", "from_environment", "locate", "recover_projects", "recover_resume",
+           "read_pdf_text", "redact", "review_candidate"]
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:gene
 MAX_PDF_BYTES = 15 * 1024 * 1024
 MAX_TEXT_CHARS = 60_000
 MAX_PROJECTS = 15
+MAX_EXPERIENCES = 15
 RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
@@ -131,22 +133,37 @@ def read_pdf_text(client: GeminiClient, data: bytes) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# 2. Resume text -> projects
+# 2. Resume text -> projects and work experience
 # --------------------------------------------------------------------------- #
 
+_STRINGS = {"type": "ARRAY", "items": {"type": "STRING"}}
 _PROJECTS_SCHEMA = {
     "type": "OBJECT",
-    "properties": {"projects": {"type": "ARRAY", "items": {
-        "type": "OBJECT",
-        "properties": {
-            "name": {"type": "STRING"},
-            "description": {"type": "STRING"},
-            "technologies": {"type": "ARRAY", "items": {"type": "STRING"}},
-            "dates": {"type": "STRING"},
-        },
-        "required": ["name", "description", "technologies"],
-    }}},
-    "required": ["projects"],
+    "properties": {
+        "projects": {"type": "ARRAY", "items": {
+            "type": "OBJECT",
+            "properties": {
+                "name": {"type": "STRING"},
+                "description": {"type": "STRING"},
+                "technologies": _STRINGS,
+                "dates": {"type": "STRING"},
+            },
+            "required": ["name", "description", "technologies"],
+        }},
+        "experience": {"type": "ARRAY", "items": {
+            "type": "OBJECT",
+            "properties": {
+                "role": {"type": "STRING"},
+                "company": {"type": "STRING"},
+                "is_internship": {"type": "BOOLEAN"},
+                "dates": {"type": "STRING"},
+                "description": {"type": "STRING"},
+                "technologies": _STRINGS,
+            },
+            "required": ["role", "company", "is_internship", "description", "technologies"],
+        }},
+    },
+    "required": ["projects", "experience"],
 }
 
 _PROMPT = (
@@ -157,7 +174,13 @@ _PROMPT = (
     "the resume names for that project. Do NOT list jobs, internships, courses, certificates or education as "
     "projects, and do NOT list systems built as part of a job or internship (described under that role). "
     "Do not list section headings, labels such as 'Tech Stack', or single bullet points as projects. "
-    "Do not invent anything. If the resume describes no projects, return an empty list.\n\n"
+    "Do not invent anything. If the resume describes no projects, return an empty list.\n"
+    "Separately, list its EXPERIENCE: every job, internship or freelance position the candidate held. 'role' and "
+    "'company' are copied exactly as written (empty string if not written), 'is_internship' is true for internships, "
+    "'dates' is copied as written, 'description' is one or two sentences of the work done in the resume's own "
+    "wording, and 'technologies' lists only tools the resume names for that position. Education, courses, training "
+    "programmes, certificates, college clubs and projects are NOT experience. If there is none, return an empty "
+    "list.\n\n"
     "RESUME TEXT:\n"
 )
 
@@ -185,12 +208,23 @@ def locate(name: str, text: str) -> tuple[int, int] | None:
     return match.span() if match else None
 
 
-def recover_projects(client: GeminiClient, text: str) -> list[dict]:
-    """Projects Gemini finds in ``text`` (sent redacted), verified against it. Raises GeminiError, also when the
-    model named projects but none of them is in the text.
+def _strings(value: Any) -> list[str]:
+    return [str(v).strip() for v in value if str(v).strip()] if isinstance(value, list) else []
 
-    Each item: ``{"name", "description", "technologies" (as listed by the model), "dates"}``. A project whose
-    name is not in the resume text is dropped (guards against invented projects).
+
+def recover_projects(client: GeminiClient, text: str) -> list[dict]:
+    """Only the projects of ``recover_resume``."""
+    return recover_resume(client, text)["projects"]
+
+
+def recover_resume(client: GeminiClient, text: str) -> dict:
+    """``{"projects": [...], "experience": [...] or None}`` found in ``text`` (sent redacted), verified against it.
+    Raises GeminiError, also when the model named projects but none of them is in the text.
+
+    Each project: ``{"name", "description", "technologies" (as listed by the model), "dates"}``; each experience:
+    ``{"role", "company", "is_internship", "dates", "description", "technologies"}``. A project whose name is not in
+    the resume text, or a position whose company and role are both absent from it, is dropped (guards against
+    invented entries). ``experience`` is None when the answer has no usable experience list.
     """
     result = client.generate_json([{"text": _PROMPT + redact(text)[:MAX_TEXT_CHARS]}], _PROJECTS_SCHEMA)
     raw = result.get("projects", []) if isinstance(result, dict) else []
@@ -204,18 +238,41 @@ def recover_projects(client: GeminiClient, text: str) -> list[dict]:
         if not key or key in seen or locate(name, text) is None:
             continue
         seen.add(key)
-        techs = item.get("technologies", [])
         projects.append({
             "name": name,
             "description": str(item.get("description", "")).strip(),
-            "technologies": [str(t).strip() for t in techs if str(t).strip()] if isinstance(techs, list) else [],
+            "technologies": _strings(item.get("technologies")),
             "dates": str(item.get("dates", "")).strip(),
         })
         if len(projects) >= MAX_PROJECTS:
             break
     if raw and not projects:
         raise GeminiError("none of the returned project names is in the resume text")
-    return projects
+    return {"projects": projects, "experience": _verified_experience(result, text)}
+
+
+def _verified_experience(result: Any, text: str) -> list[dict] | None:
+    raw = result.get("experience") if isinstance(result, dict) else None
+    if not isinstance(raw, list):
+        return None
+    found: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        role, company = (str(item.get(key, "")).strip() for key in ("role", "company"))
+        role, company = (value if locate(value, text) else "" for value in (role, company))
+        if not role and not company:
+            continue
+        found.append({
+            "role": role, "company": company,
+            "is_internship": bool(item.get("is_internship")) or "intern" in role.lower(),
+            "dates": str(item.get("dates", "")).strip(),
+            "description": str(item.get("description", "")).strip(),
+            "technologies": _strings(item.get("technologies")),
+        })
+        if len(found) >= MAX_EXPERIENCES:
+            break
+    return None if raw and not found else found
 
 
 # --------------------------------------------------------------------------- #

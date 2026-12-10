@@ -79,7 +79,7 @@ def main() -> int:
     ap.add_argument("--initial-repos", type=int, default=15, help="repositories analysed first per candidate")
     ap.add_argument("--all-profiles", action="store_true", help="merge every GitHub account found, not just the best")
     ap.add_argument("--gemini", action="store_true",
-                    help="use Gemini to find projects and read unreadable PDFs (needs GEMINI_API_KEY)")
+                    help="use Gemini to find projects and experience and read unreadable PDFs (needs GEMINI_API_KEY)")
     args = ap.parse_args()
 
     gemini = None

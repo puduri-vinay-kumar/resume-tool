@@ -11,7 +11,7 @@ _END = re.compile(r"\b(present|current|ongoing)\b", re.I)
 _LABEL = re.compile(r"^\s*(tech(?:nologies)?(?: stack)?|tools|environment)\s*:", re.I)
 
 
-def _dates(line: str) -> tuple[str | None, str | None]:
+def parse_dates(line: str) -> tuple[str | None, str | None]:
     found = list(_DATE.finditer(line))
     def value(match):
         month = match.group(1)
@@ -44,7 +44,7 @@ def extract_experiences(section_text: str, matcher: TechnologyMatcher, section: 
                     company = clean
                 break
         date_line = next((line for line in block[:5] if _DATE.search(line)), "")
-        start_date, end_date = _dates(date_line)
+        start_date, end_date = parse_dates(date_line)
         if not company or not start_date:
             warnings.append(f"Entry {index + 1}: company or date unavailable")
         body = "\n".join(block)

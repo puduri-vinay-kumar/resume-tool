@@ -103,12 +103,13 @@ and saving drops entries from older detection versions and superseded pushes.
 
 **Gemini (optional).** Set `GEMINI_API_KEY` (environment or Streamlit
 secrets; use a paid-tier key) and tick the sidebar box, or pass `--gemini` to
-`run_batch_cli.py`. Gemini then (1) finds the projects of every resume, which is
-more accurate than the rules on unusual layouts, and (2) reads PDFs that cannot
-be read even with OCR. For project finding, phone numbers, email addresses and
-LinkedIn links are removed before the text is sent; unreadable PDFs are sent as
-files. Each project name must appear in the resume and technologies still come
-from the dictionary. If a call fails, the rule-based projects are kept. Rows
+`run_batch_cli.py`. Gemini then (1) finds the projects, jobs and internships of
+every resume, which is more accurate than the rules on unusual layouts, and
+(2) reads PDFs that cannot be read even with OCR. For (1), phone numbers, email
+addresses and LinkedIn links are removed before the text is sent; unreadable PDFs
+are sent as files. Each project name, and each job's company or role, must appear
+in the resume, and technologies still come from the dictionary. If a call fails,
+the rule-based results are kept. Rows
 that used Gemini are listed in the `gemini_assist` column. `GEMINI_MODEL`
 (default `gemini-3.5-flash-lite`) and `GEMINI_MAX_CALLS` (spend cap, default
 500) tune it.
