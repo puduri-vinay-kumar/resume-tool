@@ -110,6 +110,7 @@ GOOGLE_COOLDOWN_BASE = 4.0            # seconds; doubles per consecutive throttl
 GOOGLE_COOLDOWN_MAX = 60.0
 RETRY_PASS_PAUSE = 45.0               # seconds to let the throttle clear before the second pass
 RETRY_PASS_WORKERS = 2
+NETWORK_RETRY_PAUSES = (20.0, 60.0)   # waits before the first and second re-try of Gemini / GitHub network failures
 _google_slots = threading.BoundedSemaphore(GOOGLE_MAX_CONCURRENT)
 _google_lock = threading.Lock()
 _google_cooldown_until = 0.0
@@ -977,9 +978,10 @@ def run_batch(
 
     run_pass(list(range(len(entries))), workers, report=True)
 
-    # Second, slower pass for connections Google cut under load; permanent failures (private, 404,
-    # scanned PDFs) are not retried.
-    transient = [i for i, p in enumerate(results) if p is not None and is_transient_download_failure(p.row)]
+    # Second, slower pass for connections Google cut under load, and for unreadable PDFs when Gemini could not be
+    # reached; permanent failures (private, 404, scanned PDFs) are not retried.
+    transient = [i for i, p in enumerate(results) if p is not None and (
+        is_transient_download_failure(p.row) or (gemini is not None and is_transient_gemini_pdf_failure(p.row)))]
     if transient:
         time.sleep(RETRY_PASS_PAUSE)
         run_pass(transient, min(workers, RETRY_PASS_WORKERS), report=False)
@@ -992,6 +994,17 @@ def is_transient_download_failure(row: Mapping) -> bool:
         return False
     error = str(row.get("error", ""))
     return error.endswith("attempts)") and not error.startswith("HTTP ")
+
+
+# "... after N attempts" is how GeminiClient reports a network error or a busy server that outlasted its retries.
+_GEMINI_PROJECTS_UNREACHED = re.compile(r"gemini:projects_failed \([^()]*after \d+ attempts\)")
+_GEMINI_PDF_UNREACHED = re.compile(r"gemini:pdf_read_failed \([^()]*after \d+ attempts\)")
+_GITHUB_UNREACHED = re.compile(r"GitHub API request failed \(|returned HTTP 50[0234]\b|\b50[0234] Server Error")
+
+
+def is_transient_gemini_pdf_failure(row: Mapping) -> bool:
+    """True for a resume that failed only because Gemini could not be reached to read its PDF."""
+    return row.get("status") == "error" and bool(_GEMINI_PDF_UNREACHED.search(str(row.get("warnings", ""))))
 
 
 def split_by_github_link(items: Iterable[Processed]) -> tuple[list[Processed], list[Processed]]:
@@ -1109,15 +1122,22 @@ def run_github(
                 evidence.append({**item, "repository": repo.get("repository", ""), "repository_url": repo.get("url", ""),
                                  "cache_refreshed_at": repo.get("cache_refreshed_at")})
         p.row["github_evidence_details"] = json.dumps(evidence, ensure_ascii=False)
-        if p.project_result is not None:
-            matches = project_repo_matcher.match_projects(p.project_result["projects"], info.repositories)
-            p.row["verified_project_repositories"] = json.dumps(matches, ensure_ascii=False)
-            p.row["project_repo_match_confidence"] = "; ".join(
-                f"{m['project_name']}: {m['confidence']}" for m in matches)
-            if any(m["requires_review"] for m in matches):
-                p.row["evidence_review_flags"] = "; ".join(filter(None, [p.row["evidence_review_flags"],
-                                              "Ambiguous project-repository match"]))
+        _link_project_repositories(p)
     return items
+
+
+def _link_project_repositories(p: Processed) -> None:
+    """Match the resume's projects to the analysed repositories (nothing to do without both)."""
+    if p.github is None or p.project_result is None:
+        return
+    matches = project_repo_matcher.match_projects(p.project_result["projects"], p.github.repositories)
+    p.row["verified_project_repositories"] = json.dumps(matches, ensure_ascii=False)
+    p.row["project_repo_match_confidence"] = "; ".join(f"{m['project_name']}: {m['confidence']}" for m in matches)
+    flag = "Ambiguous project-repository match"
+    flags = [f for f in str(p.row.get("evidence_review_flags", "")).split("; ") if f and f != flag]
+    if any(m["requires_review"] for m in matches):
+        flags.append(flag)
+    p.row["evidence_review_flags"] = "; ".join(flags)
 
 
 class GitHubPipeline:
@@ -1228,6 +1248,107 @@ def mark_github_skipped(items: list[Processed], reason: str) -> None:
         if p.profiles and p.row["status"] in ("ok", "partial"):
             p.row["github_status"] = "skipped"
             p.row["github_notes"] = reason
+
+
+def _gemini_unreached(p: Processed) -> bool:
+    return (p.row["status"] in ("ok", "partial") and bool(p.text.strip())
+            and bool(_GEMINI_PROJECTS_UNREACHED.search(str(p.row.get("warnings", "")))))
+
+
+def _github_unreached(p: Processed) -> bool:
+    if p.github is None:
+        return False
+    messages = [*p.github.notes, *(str(r.get("error") or "") for r in p.github.repositories)]
+    return any(_GITHUB_UNREACHED.search(m) for m in messages)
+
+
+def _retry_gemini_projects(items: list[Processed], gemini, matcher: TechnologyMatcher) -> None:
+    def one(p: Processed) -> None:
+        p.row["warnings"] = "; ".join(w for w in str(p.row["warnings"]).split("; ")
+                                      if w and not _GEMINI_PROJECTS_UNREACHED.fullmatch(w))
+        # a second failure adds its warning again and keeps the previous projects
+        p.project_result = _gemini_projects(gemini, p.text, p.row, p.project_result, matcher)
+        _link_project_repositories(p)
+
+    with ThreadPoolExecutor(max_workers=RETRY_PASS_WORKERS) as pool:
+        list(pool.map(one, items))
+
+
+def _retry_github(items: list[Processed], credentials, run_kwargs: Mapping[str, object],
+                  on_tick: Callable[[GitHubPipeline], None] | None) -> None:
+    before = [(p, p.github, dict(p.row)) for p in items]
+    pipeline = GitHubPipeline(credentials, run_kwargs)
+    for p in items:
+        p.github = None
+        pipeline.add(p)
+    pipeline.close()
+    pipeline.wait(on_tick)
+    for p, info, row in before:
+        # Never trade a partial result for nothing (e.g. the quota ran out before the re-try).
+        if p.github is None or (info.status == "done" and p.github.status != "done"):
+            p.github = info
+            p.row.clear()
+            p.row.update(row)
+
+
+def retry_network_failures(
+    items: list[Processed],
+    *,
+    gemini: gemini_fallback.GeminiClient | None = None,
+    matcher: TechnologyMatcher | None = None,
+    credentials=None,
+    github_kwargs: Mapping[str, object] | None = None,
+    on_status: Callable[[str], None] | None = None,
+    pauses: tuple[float, ...] = NETWORK_RETRY_PAUSES,
+) -> dict[str, int]:
+    """Run again, after a pause, the Gemini and GitHub calls that failed because the service could not be reached.
+
+    Call it once the first run has finished (the GitHub pipeline included). Gemini is re-tried when ``gemini`` and
+    ``matcher`` are given, GitHub when ``credentials`` are. Other failures (private repository, unknown user, rate
+    limit) are left alone. Returns how many resumes were affected and how many of them were recovered.
+    """
+    use_gemini = gemini is not None and matcher is not None
+
+    def pending() -> tuple[list[Processed], list[Processed]]:
+        return ([p for p in items if use_gemini and _gemini_unreached(p)],
+                [p for p in items if credentials is not None and _github_unreached(p)])
+
+    first_gemini, first_github = pending()
+    for number, pause in enumerate(pauses, 1):
+        for_gemini, for_github = pending()
+        if not for_gemini and not for_github:
+            break
+        label = (f"Network errors: Gemini failed for {len(for_gemini)} and GitHub for {len(for_github)} resume(s). "
+                 f"Re-try {number} of {len(pauses)}")
+        if on_status:
+            on_status(f"{label} starts in {pause:.0f} seconds...")
+        time.sleep(pause)
+        if on_status:
+            on_status(f"{label} running...")
+        if for_gemini:
+            _retry_gemini_projects(for_gemini, gemini, matcher)
+        if for_github:
+            _retry_github(for_github, credentials, github_kwargs or {},
+                          (lambda pipe: on_status(f"{label}: {pipe.status_text()}")) if on_status else None)
+    left_gemini, left_github = pending()
+    return {"gemini_failed": len(first_gemini), "gemini_recovered": len(first_gemini) - len(left_gemini),
+            "github_failed": len(first_github), "github_recovered": len(first_github) - len(left_github)}
+
+
+def retry_message(counts: Mapping[str, int]) -> tuple[str, str] | None:
+    """The outcome of ``retry_network_failures`` as (level, text); None when nothing had to be re-tried."""
+    parts, left = [], 0
+    for key, label in (("gemini", "Gemini"), ("github", "GitHub")):
+        failed, recovered = counts.get(f"{key}_failed", 0), counts.get(f"{key}_recovered", 0)
+        if failed:
+            parts.append(f"{label} recovered {recovered} of {failed}")
+            left += failed - recovered
+    if not parts:
+        return None
+    text = "Re-tried after network errors: " + ", ".join(parts) + " resume(s)."
+    if left:
+        text += " Check your internet connection and run the remaining ones again."
+    return ("warning" if left else "info", text)
 
 
 def profile_confidence_message(items: list[Processed]) -> tuple[str, str] | None:
@@ -1865,6 +1986,7 @@ def main() -> None:
         bar = st.progress(0.0, text="Starting...")
         t0 = time.perf_counter()
         st.session_state["github_summary"] = None            # never show a previous run's outcome
+        st.session_state["retry_message"] = None
 
         # GitHub analysis now overlaps resume reading: resumes with a GitHub link are analysed in a background
         # thread while the others are still downloading. Preconditions are checked first.
@@ -1968,6 +2090,24 @@ def main() -> None:
                 gtext.empty()
                 finish_without_link(items)
                 st.info("No GitHub profile was found in any resume, so there was nothing to analyse.")
+
+        # Calls lost to a network drop are made again, so a short outage does not leave candidates incomplete.
+        status = st.empty()
+        github_ran = pipeline is not None and pipeline.submitted > 0
+        counts = retry_network_failures(
+            items,
+            gemini=gemini_client if use_gemini else None,
+            matcher=extractor.matcher if extractor is not None else None,
+            credentials=credentials if github_ran else None,
+            github_kwargs=pipeline.run_kwargs if github_ran else None,
+            on_status=status.caption,
+        )
+        status.empty()
+        st.session_state["retry_message"] = retry_message(counts)
+        if counts["github_failed"]:
+            st.session_state["github_summary"] = (
+                github_enricher.summarize(p.github for p in items if p.github is not None), pipeline.last_rate,
+            )
         st.session_state["items"] = items
         st.session_state.pop("ranking_config", None)
         st.session_state["include_raw"] = include_raw
@@ -1985,6 +2125,8 @@ def main() -> None:
     m3.metric("Failed / partial", len(df) - ok)
     m4.metric("Wall time (s)", f"{st.session_state.get('elapsed', 0):.1f}")
 
+    if retried := st.session_state.get("retry_message"):
+        getattr(st, retried[0])(retried[1])
     for level, text in github_summary_messages(*(st.session_state.get("github_summary") or ({}, None))):
         getattr(st, level)(text)
     confidence = profile_confidence_message(items)

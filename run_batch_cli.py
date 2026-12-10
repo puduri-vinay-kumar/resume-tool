@@ -124,6 +124,13 @@ def main() -> int:
         nonlocal ok
         future, items, upto = pending
         gh_summary = future.result() if future is not None else ""
+        counts = app.retry_network_failures(
+            items, gemini=gemini, matcher=shared, credentials=credentials,
+            github_kwargs=dict(skip_forks=True, all_profiles=args.all_profiles, max_repos=args.max_repos,
+                               initial_repo_budget=args.initial_repos, scan_method=args.scan_method),
+            on_status=None)
+        if retried := app.retry_message(counts):
+            print("  " + retried[1], flush=True)
         df = app.to_dataframe(items)
         cols = app.output_columns(df, include_diagnostics=True)
         buf = io.StringIO()

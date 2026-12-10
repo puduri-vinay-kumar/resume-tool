@@ -56,7 +56,7 @@ exports additionally use the packages listed in `requirements.txt`.
 Run the tests from the repository root:
 
 ```powershell
-python -m unittest test_section_detector test_project_extractor test_technology_inference test_candidate_ranker test_csv_export test_evidence_features test_github_api_scan test_repository_filter test_repository_analysis test_internal_projects test_github_profile test_resume_download test_sheet_cells
+python -m unittest test_section_detector test_project_extractor test_technology_inference test_candidate_ranker test_csv_export test_evidence_features test_github_api_scan test_repository_filter test_repository_analysis test_internal_projects test_github_profile test_resume_download test_sheet_cells test_network_retry
 python test_section_detector.py   # section-detector report with precision/recall and timing
 ```
 
@@ -94,6 +94,9 @@ Machine Learning). Keep rules narrow: a rule that fires for most candidates
   ambiguous short terms (for example `C`, `R`, `Go`) remain context-sensitive.
 - `ProjectExtractor` receives a `TechnologyMatcher` instance; avoid reversing
   this dependency or importing higher-level UI modules into core modules.
+- Gemini and GitHub calls that fail because the service cannot be reached are re-tried after the run
+  (`app.retry_network_failures`, used by the UI and the CLI; tested in `test_network_retry.py`). Rate limits,
+  unknown users and private repositories are not re-tried.
 - Preserve error-stage reporting and nonfatal per-resume failures in batch
   processing; one bad file should not abort a candidate batch.
 
