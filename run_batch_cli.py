@@ -4,7 +4,7 @@
                             [--github] [--scan-method hybrid|api|clone]
 
 Each chunk is processed, appended to ``output.csv`` and freed, so a 1000-row file never sits in memory at once
-(with ``--github`` the GitHub analysis of one chunk overlaps the reading of the next). Rerun the same command to resume: rows whose
+(with ``--github`` a chunk's resumes are all read first, then their GitHub accounts are analysed). Rerun the same command to resume: rows whose
 resume_link is already in the output are skipped. Diagnostic columns (status, error_stage,
 error) are always written so failures can be re-run from the output file.
 
@@ -21,7 +21,6 @@ import csv
 import io
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -119,18 +118,8 @@ def main() -> int:
     t0 = time.perf_counter()
     ok = 0
 
-    def write_chunk(pending: tuple) -> None:
-        """Wait for the chunk's GitHub analysis (it ran while the next chunk was being read), then append its rows."""
+    def write_chunk(items: list, upto: int, gh_summary: str) -> None:
         nonlocal ok
-        future, items, upto = pending
-        gh_summary = future.result() if future is not None else ""
-        counts = app.retry_network_failures(
-            items, gemini=gemini, matcher=shared, credentials=credentials,
-            github_kwargs=dict(skip_forks=True, all_profiles=args.all_profiles, max_repos=args.max_repos,
-                               initial_repo_budget=args.initial_repos, scan_method=args.scan_method),
-            on_status=None)
-        if retried := app.retry_message(counts):
-            print("  " + retried[1], flush=True)
         df = app.to_dataframe(items)
         cols = app.output_columns(df, include_diagnostics=True)
         buf = io.StringIO()
@@ -141,23 +130,25 @@ def main() -> int:
         print(f"{upto}/{len(entries)}  ok so far: {ok}  elapsed {time.perf_counter() - t0:.0f}s"
               + (f"  | GitHub: {gh_summary}" if gh_summary else ""), flush=True)
 
-    # One background worker runs the GitHub analysis of chunk N while chunk N+1 is downloaded and parsed.
-    # At most two chunks are held in memory; a chunk is written (and so counted as done) only after its GitHub step.
-    pool = ThreadPoolExecutor(max_workers=1)
-    pending: tuple | None = None
-    try:
-        for start in range(0, len(entries), args.chunk):
-            part = entries[start:start + args.chunk]
-            items = app.run_batch(part, detector, args.workers, matcher=matcher, extractor=extractor, gemini=gemini)
-            print("  " + app.github_group_message(items), flush=True)
-            if pending is not None:
-                write_chunk(pending)
-            future = pool.submit(analyse_github, items, credentials, args) if credentials is not None else None
-            pending = (future, items, start + len(part))
-        if pending is not None:
-            write_chunk(pending)
-    finally:
-        pool.shutdown(wait=True)
+    def report_retry(counts: dict) -> None:
+        if retried := app.retry_message(counts):
+            print("  " + retried[1], flush=True)
+
+    # Each chunk goes through two steps, one after the other: read the resumes, then analyse GitHub.
+    # A chunk is written (and so counted as done) only after both.
+    for start in range(0, len(entries), args.chunk):
+        part = entries[start:start + args.chunk]
+        items = app.run_batch(part, detector, args.workers, matcher=matcher, extractor=extractor, gemini=gemini)
+        report_retry(app.retry_network_failures(items, gemini=gemini, matcher=shared))
+        print("  " + app.github_group_message(items), flush=True)
+        gh_summary = ""
+        if credentials is not None:
+            gh_summary = analyse_github(items, credentials, args)
+            report_retry(app.retry_network_failures(
+                items, credentials=credentials,
+                github_kwargs=dict(skip_forks=True, all_profiles=args.all_profiles, max_repos=args.max_repos,
+                                   initial_repo_budget=args.initial_repos, scan_method=args.scan_method)))
+        write_chunk(items, start + len(part), gh_summary)
     print(f"Done. Output: {out}")
     return 0
 

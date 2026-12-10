@@ -96,6 +96,8 @@ MAX_PDF_PAGES = 20                    # resumes are short; cap pathological file
 # Scanned PDFs (no text layer) are read with OCR when rapidocr-onnxruntime is installed; RESUME_OCR=0 disables it.
 OCR_ENABLED = os.environ.get("RESUME_OCR", "1") != "0"
 OCR_MAX_PAGES = 4                     # OCR is slow; a resume is 1-2 pages
+SPARSE_TEXT_CHARS = 600               # a PDF with less text than this may keep the rest in images
+HIDDEN_CHAR_LIMIT = 500               # this many invisible characters means the text layer is deliberately scrambled
 # PDFs are parsed in separate processes (parsing is CPU work; threads cannot run it in parallel).
 # Each worker holds its own PDF library (~100 MB+), so the default is small; raise it with
 # RESUME_PARSE_PROCESSES on a machine with plenty of free RAM.
@@ -479,6 +481,31 @@ def _ocr_pdf(data: bytes) -> str:
     return text
 
 
+_INVISIBLE = re.compile("[\u200b-\u200d\u2060\ufeff]")      # zero-width characters, which split words apart
+
+
+def _repair_pdf_text(data: bytes, text: str) -> tuple[str, str]:
+    """``(text, warning)``: the page images are read with OCR when the PDF's text layer cannot be trusted.
+
+    That is when it holds hardly any text (the rest of the resume is a picture) or is full of invisible characters
+    ("ATS protection" templates also hide junk words in it). Otherwise, or if OCR does no better, the text layer is
+    kept with the invisible characters removed.
+    """
+    scrambled = len(_INVISIBLE.findall(text)) >= HIDDEN_CHAR_LIMIT
+    text = _INVISIBLE.sub("", text)
+    if not scrambled and len(text.strip()) >= SPARSE_TEXT_CHARS:
+        return text, ""
+    try:
+        seen = _ocr_pdf(data)
+    except ResumeError:
+        return text, ""
+    if scrambled and len(seen.strip()) >= SPARSE_TEXT_CHARS:
+        return seen, "ocr:text_layer_was_scrambled"
+    if len(seen.strip()) >= 2 * len(text.strip()):
+        return seen, "ocr:text_was_mostly_in_images"
+    return text, ""
+
+
 def _pdf_text(data: bytes) -> str:
     text = ""
     try:
@@ -578,6 +605,7 @@ class Processed:
         project_result: ProjectExtractionResult | None = None,
         profiles: list[str] | None = None,
         profile_search: github_enricher.ProfileSearch | None = None,
+        repo_links: list[str] | None = None,
     ) -> None:
         self.row = row
         self.text = text
@@ -586,6 +614,7 @@ class Processed:
         self.project_result = project_result
         self.profiles = profiles or []                       # candidate usernames, the candidate's own account first
         self.profile_search = profile_search                 # scores and reasons behind that order
+        self.repo_links = repo_links or []                   # GitHub repository URLs written or hyperlinked in it
         self.github: github_enricher.GitHubInfo | None = None   # filled by run_github()
 
 
@@ -803,6 +832,7 @@ def process_resume(
     text, result, match_rows, project_result = "", None, [], None
     profiles: list[str] = []
     profile_search: github_enricher.ProfileSearch | None = None
+    repo_links: list[str] = []
     early_warnings: list[str] = []
     if warning := phone_warning(phone):
         early_warnings.append(warning)
@@ -847,6 +877,12 @@ def process_resume(
                 if not text:
                     raise
                 fast = None
+        if kind == "pdf" and not gemini_text and "ocr:text_from_scanned_pdf" not in early_warnings:
+            text, repaired = _repair_pdf_text(data, text)
+            if repaired:
+                early_warnings.append(repaired)
+        else:
+            text = _INVISIBLE.sub("", text)
         row["parse_s"] = round(time.perf_counter() - t0, 3)
         row["text_chars"] = len(text)
 
@@ -856,6 +892,7 @@ def process_resume(
         try:
             # PDFs read by PyMuPDF already have their hyperlinks: no second parse.
             links = fast[1] if fast is not None else github_enricher.extract_links(data, url)
+            repo_links = _repository_links(text, links)
             profile_search = github_enricher.find_profile_candidates(
                 text, links, github_enricher.guess_name(text, link), extra_blocked=blocked_accounts
             )
@@ -940,8 +977,17 @@ def process_resume(
         row["error_stage"], row["error"] = "unexpected", f"{type(e).__name__}: {str(e)[:150]}"
     return Processed(
         row=row, text=text, result=result, match_rows=match_rows, project_result=project_result, profiles=profiles,
-        profile_search=profile_search,
+        profile_search=profile_search, repo_links=repo_links,
     )
+
+
+_REPOSITORY_URL = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)", re.IGNORECASE)
+
+
+def _repository_links(text: str, links: Iterable[str]) -> list[str]:
+    """Every GitHub repository the resume points to, from its hyperlinks and from URLs typed in the text."""
+    found = _REPOSITORY_URL.findall("\n".join([*links, text]))
+    return _unique(f"https://github.com/{owner}/{repo.rstrip('.')}" for owner, repo in found)
 
 
 def run_batch(
@@ -1130,7 +1176,8 @@ def _link_project_repositories(p: Processed) -> None:
     """Match the resume's projects to the analysed repositories (nothing to do without both)."""
     if p.github is None or p.project_result is None:
         return
-    matches = project_repo_matcher.match_projects(p.project_result["projects"], p.github.repositories)
+    matches = project_repo_matcher.match_projects(p.project_result["projects"], p.github.repositories,
+                                                  resume_links=p.repo_links)
     p.row["verified_project_repositories"] = json.dumps(matches, ensure_ascii=False)
     p.row["project_repo_match_confidence"] = "; ".join(f"{m['project_name']}: {m['confidence']}" for m in matches)
     flag = "Ambiguous project-repository match"
@@ -1141,9 +1188,9 @@ def _link_project_repositories(p: Processed) -> None:
 
 
 class GitHubPipeline:
-    """Runs the GitHub analysis in ONE background thread while the remaining resumes are still being read.
+    """Runs the GitHub analysis in ONE background thread, in batches.
 
-    ``add`` is called with every finished resume (see ``run_batch(on_item=...)``). Resumes with a GitHub link are
+    ``add`` is called with every resume once all of them have been read. Resumes with a GitHub link are
     collected into batches of ``batch_size`` and analysed one batch at a time with ``run_github``, so repositories
     shared between batches come from the cache and API quota is checked live before each batch. Resumes without a
     link never enter the pipeline. Never raises: a failed batch marks its rows ``github_status = failed``.
@@ -1988,13 +2035,12 @@ def main() -> None:
         st.session_state["github_summary"] = None            # never show a previous run's outcome
         st.session_state["retry_message"] = None
 
-        # GitHub analysis now overlaps resume reading: resumes with a GitHub link are analysed in a background
-        # thread while the others are still downloading. Preconditions are checked first.
+        # Two steps, one after the other: first every resume is read, then the GitHub accounts found in them are
+        # analysed. The GitHub preconditions are checked first, so a missing token is reported straight away.
         pipeline: GitHubPipeline | None = None
         credentials = None
         skip_reason = ""
         token_key = ""
-        gtext = st.empty()
         if run_gh:
             # A pause belongs to the tokens that hit the limit: a different or added token is not paused.
             token_key = hashlib.sha256("\n".join(tokens).encode()).hexdigest()[:16]
@@ -2035,11 +2081,12 @@ def main() -> None:
                     min_matching_projects=screening_config[3] if screening_config and len(screening_config) > 3 else 2,
                 ))
 
-        def show_progress(done: int, total: int) -> None:    # main thread only: Streamlit is not thread-safe
-            bar.progress(done / total, text=f"{done}/{total} processed")
-            if pipeline is not None:
-                gtext.caption(pipeline.status_text())
+        step = "Step 1 of 2: " if pipeline is not None else ""
 
+        def show_progress(done: int, total: int) -> None:    # main thread only: Streamlit is not thread-safe
+            bar.progress(done / total, text=f"{step}{done}/{total} resumes read")
+
+        status = st.empty()
         try:
             items = run_batch(
                 entries, detector, workers,
@@ -2048,8 +2095,18 @@ def main() -> None:
                 extractor=extractor,
                 blocked_accounts=parse_blocked_accounts(blocked_text),
                 gemini=gemini_client if use_gemini else None,
-                on_item=pipeline.add if pipeline is not None else None,
             )
+            # Gemini calls lost to a network drop are made again before moving on.
+            gemini_counts = retry_network_failures(
+                items,
+                gemini=gemini_client if use_gemini else None,
+                matcher=extractor.matcher if extractor is not None else None,
+                on_status=status.caption,
+            )
+            status.empty()
+            if pipeline is not None:
+                for item in items:
+                    pipeline.add(item)
         finally:
             if pipeline is not None:
                 pipeline.close()                          # always release the worker, even if reading failed
@@ -2060,15 +2117,14 @@ def main() -> None:
             mark_github_skipped(items, skip_reason)
         elif pipeline is not None:
             if pipeline.submitted:
-                gbar = st.progress(0.0, text="Finishing the GitHub analysis...")
+                gbar = st.progress(0.0, text="Step 2 of 2: starting the GitHub analysis...")
 
                 def tick(pipe: GitHubPipeline) -> None:
                     done, total = pipe.repo_progress
-                    gbar.progress(done / total if total else 0.0, text=pipe.status_text())
+                    gbar.progress(done / total if total else 0.0, text=f"Step 2 of 2: {pipe.status_text()}")
 
                 pipeline.wait(tick)
                 gbar.empty()
-                gtext.empty()
                 finish_without_link(items)
                 for message in pipeline.warnings:
                     st.warning(message)
@@ -2087,24 +2143,22 @@ def main() -> None:
                 )
             else:
                 pipeline.wait()
-                gtext.empty()
                 finish_without_link(items)
                 st.info("No GitHub profile was found in any resume, so there was nothing to analyse.")
 
-        # Calls lost to a network drop are made again, so a short outage does not leave candidates incomplete.
+        # GitHub calls lost to a network drop are made again, so a short outage does not leave candidates incomplete.
         status = st.empty()
         github_ran = pipeline is not None and pipeline.submitted > 0
-        counts = retry_network_failures(
+        github_counts = retry_network_failures(
             items,
-            gemini=gemini_client if use_gemini else None,
-            matcher=extractor.matcher if extractor is not None else None,
             credentials=credentials if github_ran else None,
             github_kwargs=pipeline.run_kwargs if github_ran else None,
             on_status=status.caption,
         )
         status.empty()
-        st.session_state["retry_message"] = retry_message(counts)
-        if counts["github_failed"]:
+        st.session_state["retry_message"] = retry_message(
+            {**gemini_counts, **{k: v for k, v in github_counts.items() if k.startswith("github_")}})
+        if github_counts["github_failed"]:
             st.session_state["github_summary"] = (
                 github_enricher.summarize(p.github for p in items if p.github is not None), pipeline.last_rate,
             )

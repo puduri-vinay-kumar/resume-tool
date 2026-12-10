@@ -69,7 +69,7 @@ class OcrFallbackTests(unittest.TestCase):
     def test_text_pdf_never_calls_ocr(self):
         with patch.object(app, "download", return_value=b"data"), \
                 patch.object(app, "detect_kind", return_value="pdf"), \
-                patch.object(app, "_fast_pdf", return_value=("SKILLS\nPython", [])), \
+                patch.object(app, "_fast_pdf", return_value=("SKILLS\n" + "Python, SQL\n" * 60, [])), \
                 patch.object(app, "_ocr_pdf") as ocr:
             processed = app.process_resume("1", "https://example.com/r.pdf", SectionDetector())
         ocr.assert_not_called()

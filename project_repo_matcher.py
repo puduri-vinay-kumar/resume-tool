@@ -23,13 +23,37 @@ def _repo_key(value: str) -> str:
     return "/".join(parts[:2]).casefold().removesuffix(".git") if len(parts) >= 2 else ""
 
 
+# Words too common in project titles to identify a repository on their own.
+_GENERIC_WORDS = frozenset(
+    "and the for with using based app application apps system platform project web website site portal tool "
+    "dashboard management online smart data analysis analytics detection prediction predictor assistant agent "
+    "powered learning machine model full stack frontend backend clone api".split())
+
+
+def _words(value: str) -> set[str]:
+    """Distinctive words of a title or repository name ("SkillMarket-app" -> {"skill", "market"})."""
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(value))
+    return _tokens(spaced) - _GENERIC_WORDS
+
+
+def _titles(project_name: str) -> list[str]:
+    """The project name and, when it carries a subtitle ("Name – what it does"), the part before it."""
+    short = re.split(r"\s+-\s+|\s*[–—|:(]\s*", project_name)[0].strip()
+    return [project_name, short] if short != project_name and len(_name(short)) >= 5 else [project_name]
+
+
 def match_projects(projects: list[dict], repositories: list[dict], high: float = .80,
-                   medium: float = .55, ambiguity_gap: float = .08) -> list[dict]:
-    """Return a record for every project, including unmatched and ambiguous ones."""
+                   medium: float = .55, ambiguity_gap: float = .08, resume_links: list[str] | None = None) -> list[dict]:
+    """Return a record for every project, including unmatched and ambiguous ones.
+
+    A project's own ``links`` identify its repository outright. ``resume_links`` are repository URLs found anywhere
+    in the resume: such a repository matches the project whose title resembles its name.
+    """
     if not 0 <= medium <= high <= 1:
         raise ValueError("confidence thresholds must satisfy 0 <= medium <= high <= 1")
     used: set[str] = set()
     output = []
+    linked_keys = {_repo_key(link) for link in resume_links or []} - {""}
     for project in projects:
         pname = str(project.get("project_name") or "")
         links = {_repo_key(link) for link in project.get("links", [])}
@@ -41,7 +65,11 @@ def match_projects(projects: list[dict], repositories: list[dict], high: float =
             key = _repo_key(url)
             direct = bool(key and key in links)
             repo_name = full.rsplit("/", 1)[-1]
-            name_score = SequenceMatcher(None, _name(pname), _name(repo_name)).ratio() if pname and repo_name else 0
+            titles = _titles(pname) if pname and repo_name else []
+            name_score = max((SequenceMatcher(None, _name(t), _name(repo_name)).ratio() for t in titles), default=0)
+            exact = any(_name(t) == _name(repo_name) and len(_name(t)) >= 5 for t in titles)
+            linked = bool(key in linked_keys and titles
+                          and (name_score >= .7 or _words(pname) & _words(repo_name)))
             left, right = _tokens(project.get("description") or ""), _tokens(repo.get("description") or "")
             description = len(left & right) / len(left | right) if left and right else 0
             ptech = set(project.get("technologies") or [])
@@ -52,7 +80,9 @@ def match_projects(projects: list[dict], repositories: list[dict], high: float =
                        (description, .15, bool(left and right)), (overlap, .10, bool(ptech and rtech))]
             denominator = sum(weight for _, weight, available in signals if available)
             score = 1.0 if direct else sum(value * weight for value, weight, available in signals if available) / denominator if denominator else 0
-            reasons = (["explicit_repository_url"] if direct else [])
+            if exact or linked:
+                score = max(score, high)
+            reasons = (["explicit_repository_url"] if direct else []) + (["linked_in_resume"] if linked else [])
             if name_score >= .7:
                 reasons.append("project_name_similarity")
             if description >= .25:
@@ -60,15 +90,16 @@ def match_projects(projects: list[dict], repositories: list[dict], high: float =
             if overlap:
                 reasons.append("technology_overlap")
             # A shared technology list by itself cannot establish identity.
-            independent = direct or name_score >= .7 or (name_score >= .45 and description >= .25)
+            independent = direct or linked or name_score >= .7 or (name_score >= .45 and description >= .25)
             if independent and (direct or score >= medium):
-                choices.append((score, direct, full, url, reasons))
-        choices.sort(key=lambda item: (-item[0], item[2]))
+                choices.append((score, direct, full, url, reasons, linked))
+        choices.sort(key=lambda item: (-item[0], not item[5], item[2]))
         best = choices[0] if choices else None
         ambiguous = bool(best and not best[1] and len(choices) > 1
-                         and best[0] - choices[1][0] < ambiguity_gap)
+                         and best[0] - choices[1][0] < ambiguity_gap
+                         and not (best[5] and not choices[1][5]))     # the resume's own link settles a near tie
         conflict = bool(best and best[2].casefold() in used and not best[1])
-        confidence = ("high" if best and (best[1] or best[0] >= high and len(best[4]) >= 2)
+        confidence = ("high" if best and (best[1] or best[5] or best[0] >= high and len(best[4]) >= 2)
                       else "medium" if best and best[0] >= medium else "no_match")
         if ambiguous or conflict:
             confidence = "low"

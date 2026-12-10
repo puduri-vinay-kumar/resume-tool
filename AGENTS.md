@@ -23,7 +23,7 @@ directory.
 | `technology_matcher.py` | Dictionary-driven matching, ambiguity checks, and evidence spans. |
 | `project_extractor.py` | Project boundary detection and per-project technology attribution. |
 | `resume.py`, `pdf_parse.py` | Downloading and PDF/DOCX/text extraction helpers. |
-| `pdf_ocr.py` | Optional OCR (RapidOCR) for scanned PDFs with no text layer. Input-layer fallback only: matching, section detection and project extraction stay rule-based. Tested in `test_pdf_ocr.py`. |
+| `pdf_ocr.py` | Optional OCR (RapidOCR) for scanned PDFs with no text layer, and for PDFs whose text layer is nearly empty or full of invisible characters (`app._repair_pdf_text`, tested in `test_resume_repair.py`). Input-layer fallback only: matching, section detection and project extraction stay rule-based. Tested in `test_pdf_ocr.py`. |
 | `jd_ranker.py` | Ranks extracted candidates against must-have / good-to-have skills (typed or picked from a JD) using experience, project, GitHub and listed-skill evidence. Tested in `test_jd_ranker.py`. |
 | `gemini_fallback.py` | Optional Gemini (REST) project extraction for every resume, and reading of unreadable PDFs. Tested in `test_gemini_fallback.py` (no network). |
 | `run_batch_cli.py` | Chunked, resumable command-line batch runner (low memory; no Streamlit). |
@@ -32,6 +32,7 @@ directory.
 | `xlsx_export.py` | Formatted XLSX export (detail/JSON columns are not wrapped). |
 | `sheet_cells.py` | Caps every exported cell at 32,000 characters (Excel's limit is 32,767): long JSON evidence lists stay valid JSON, strongest entries first. Used by the CSV/XLSX exports, the on-screen table and `run_batch_cli.py`; the app's `.json` download is untruncated. Tested in `test_sheet_cells.py`. |
 | `dictionaries/` | Technology master list and alias mapping; edit these rather than hard-coding ordinary technology additions. `internal_projects.txt` lists projects assigned by the training company. |
+| `project_repo_matcher.py` | Matches resume projects to analysed GitHub repositories by project link, repository links elsewhere in the resume, and name (subtitles ignored). |
 | `internal_projects.py` | Matches resume project titles and repository names against `internal_projects.txt`; matches are removed from projects, project technologies and the GitHub stack. |
 | `test_section_detector.py` | Table-driven `unittest` coverage for section detection. |
 | `test_project_extractor.py` | Project splitting on real-world PDF layouts (synthetic text). |
@@ -56,7 +57,7 @@ exports additionally use the packages listed in `requirements.txt`.
 Run the tests from the repository root:
 
 ```powershell
-python -m unittest test_section_detector test_project_extractor test_technology_inference test_candidate_ranker test_csv_export test_evidence_features test_github_api_scan test_repository_filter test_repository_analysis test_internal_projects test_github_profile test_resume_download test_sheet_cells test_network_retry
+python -m unittest test_section_detector test_project_extractor test_technology_inference test_candidate_ranker test_csv_export test_evidence_features test_github_api_scan test_repository_filter test_repository_analysis test_internal_projects test_github_profile test_resume_download test_sheet_cells test_network_retry test_resume_repair
 python test_section_detector.py   # section-detector report with precision/recall and timing
 ```
 
