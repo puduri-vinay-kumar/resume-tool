@@ -21,9 +21,9 @@ TRACKER = [{"name": "Expense Tracker", "description": "", "technologies": [], "d
 
 
 class FakeGemini:
-    def __init__(self, *, projects=None, experience=None, pdf_text="", error=None):
+    def __init__(self, *, projects=None, experience=None, skills=(), pdf_text="", error=None):
         self.projects, self.pdf_text, self.error, self.calls = projects or [], pdf_text, error, 0
-        self.experience = experience
+        self.experience, self.skills = experience, list(skills)
 
     # recover_projects / read_pdf_text call generate_json
     def generate_json(self, parts, schema):
@@ -32,7 +32,7 @@ class FakeGemini:
             raise GeminiError(self.error)
         if "projects" not in schema["properties"]:
             return {"text": self.pdf_text}
-        answer = {"projects": self.projects}
+        answer = {"projects": self.projects, "skills": self.skills}
         return answer if self.experience is None else {**answer, "experience": self.experience}
 
 
@@ -135,9 +135,8 @@ class ExperienceTests(unittest.TestCase):
         fake = FakeGemini(experience=[job(), job(role="Chief Wizard", company="Imaginary Corp")])
         row = run(JOBS, fake).row
         self.assertEqual(fake.calls, 1)
-        self.assertEqual(row["num_experience"], 1)                      # the invented one was dropped
-        self.assertEqual(row["experience_summary"],
-                         "Python Developer Intern at Acme Labs (Jan 2025 - Jun 2025) [internship]")
+        self.assertEqual((row["num_experience"], row["num_internships"]), (0, 1))   # the invented one was dropped
+        self.assertEqual(row["internship_summary"], "Python Developer Intern at Acme Labs (Jan 2025 - Jun 2025)")
         entry = json.loads(row["internship_evidence_details"])["experiences"][0]
         self.assertEqual((entry["start_date"], entry["end_date"]), ("2025-01", "2025-06"))
         self.assertEqual(set(entry["technologies"]), {"Python", "Django", "PostgreSQL"})   # no Kubernetes: not in the resume
@@ -145,14 +144,34 @@ class ExperienceTests(unittest.TestCase):
         self.assertEqual(json.loads(row["experience_evidence_details"])["experiences"], [])
 
     def test_an_empty_list_means_no_experience(self):
-        self.assertEqual(run(JOBS, FakeGemini(experience=[])).row["num_experience"], 0)
+        row = run(JOBS, FakeGemini(experience=[])).row
+        self.assertEqual((row["num_experience"], row["num_internships"]), (0, 0))
+
+    def test_jobs_are_counted_apart_from_internships_and_courses_are_ignored(self):
+        text = JOBS + "Software Engineer\nBeta Corp\nData Analytics MasterClass\nGamma Institute\n"
+        fake = FakeGemini(experience=[
+            job(), job(role="Software Engineer", company="Beta Corp", is_internship=False),
+            job(role="Data Analytics MasterClass", company="Gamma Institute"),
+        ])
+        row = run(text, fake).row
+        self.assertEqual((row["num_experience"], row["num_internships"]), (1, 1))
+        self.assertTrue(row["experience_summary"].startswith("Software Engineer at Beta Corp"))
+        self.assertNotIn("MasterClass", row["experience_summary"] + row["internship_summary"])
 
     def test_the_rule_result_is_kept_without_a_usable_answer(self):
         rules = run(JOBS, None).row
-        self.assertEqual(rules["num_experience"], 1)
+        self.assertEqual((rules["num_experience"], rules["num_internships"]), (0, 1))
         for fake in (FakeGemini(error="HTTP 503 after 3 attempts"), FakeGemini(),
                      FakeGemini(experience=[job(role="Chief Wizard", company="Imaginary Corp")])):
-            self.assertEqual(run(JOBS, fake).row["experience_summary"], rules["experience_summary"])
+            self.assertEqual(run(JOBS, fake).row["internship_summary"], rules["internship_summary"])
+
+
+class SkillTests(unittest.TestCase):
+    def test_skills_missed_by_the_rules_are_added_if_written_in_the_resume(self):
+        text = "SUMMARY                 SKILLS\nStudent developer      Django    PostgreSQL\n"
+        row = run(text, FakeGemini(skills=["Django", "PostgreSQL", "Kubernetes"])).row
+        self.assertTrue({"Django", "PostgreSQL"} <= set(row["tech_skills"].split("; ")))
+        self.assertNotIn("Kubernetes", row["tech_skills"])                 # not in the resume
 
 
 class UnreadablePdfTests(unittest.TestCase):

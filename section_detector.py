@@ -58,7 +58,7 @@ OTHER_KEY = "other"
 
 SECTION_ALIASES: dict[str, tuple[str, ...]] = {
     "skills": (
-        "skills", "technical skills", "key skills", "core skills",
+        "skills", "technical skills", "key skills", "core skills", "tehnical skills", "techincal skills",
         "core competencies", "technical competencies", "technical proficiency",
         "technical expertise", "skills and tools", "skills and technologies",
         "skill set", "skillset", "areas of expertise", "it skills",

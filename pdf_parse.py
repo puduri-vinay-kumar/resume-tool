@@ -121,6 +121,19 @@ def page_text(page, flags: int) -> str:
     return "".join(b[4] if b[4].endswith("\n") else b[4] + "\n" for b in ordered)
 
 
+def pdf_stored_text(data: bytes, max_pages: int = 20) -> str:
+    """Text in the order the PDF stores it, which usually keeps a side column in one piece even when the page layout
+    mixes it into the lines of the main column. Raises ValueError when the PDF cannot be read."""
+    import pymupdf
+
+    try:
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            flags = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES
+            return "\n".join(page.get_text("text", flags=flags) for i, page in enumerate(doc) if i < max_pages)
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"{type(e).__name__}: {str(e)[:120]}") from None
+
+
 def pdf_text_and_links(data: bytes, max_pages: int = 20) -> tuple[str, list[str]]:
     import pymupdf
 

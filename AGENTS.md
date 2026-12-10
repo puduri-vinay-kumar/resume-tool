@@ -24,8 +24,8 @@ directory.
 | `project_extractor.py` | Project boundary detection and per-project technology attribution. |
 | `resume.py`, `pdf_parse.py` | Downloading and PDF/DOCX/text extraction helpers. |
 | `pdf_ocr.py` | Optional OCR (RapidOCR) for scanned PDFs with no text layer, and for PDFs whose text layer is nearly empty or full of invisible characters (`app._repair_pdf_text`, tested in `test_resume_repair.py`). Input-layer fallback only: matching, section detection and project extraction stay rule-based. Tested in `test_pdf_ocr.py`. |
-| `jd_ranker.py` | Ranks extracted candidates against must-have / good-to-have skills (typed or picked from a JD) using experience, project, GitHub and listed-skill evidence. Tested in `test_jd_ranker.py`. |
-| `gemini_fallback.py` | Optional Gemini (REST) project, job and internship extraction for every resume (one call), and reading of unreadable PDFs. Tested in `test_gemini_fallback.py` (no network). |
+| `jd_ranker.py` | Ranks extracted candidates against must-have / good-to-have skills (typed or picked from a JD) using experience, project, GitHub and listed-skill evidence. The app can then have Gemini (`gemini-3.8-flash`, `GEMINI_REVIEW_MODEL`) read the best matches, 3x the wanted number by default, and keep the top N. Tested in `test_jd_ranker.py`. |
+| `gemini_fallback.py` | Optional Gemini (REST) project, job, internship and listed-skill extraction for every resume (one call), and reading of unreadable PDFs. Tested in `test_gemini_fallback.py` (no network). |
 | `run_batch_cli.py` | Chunked, resumable command-line batch runner (low memory; no Streamlit). |
 | `github_profile.py`, `github_enricher.py`, `analyzer.py` | GitHub-profile discovery and repository technology analysis. |
 | `profile_filter.py`, `filter_panel.py` | DataFrame filtering and Streamlit filter controls. |

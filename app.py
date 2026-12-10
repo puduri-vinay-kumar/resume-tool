@@ -135,7 +135,7 @@ TECH_COLUMNS = [f"tech_{k}" for k in TECH_SECTION_KEYS]
 # internal_projects: resume projects assigned by the training company, removed from every project/technology column
 # gemini_assist: "text" and/or "projects" when the optional Gemini fallback helped with this resume (empty otherwise)
 PROJECT_COLUMNS = ["projects_summary", "unrecognized_technologies", "inferred_technologies", "internal_projects",
-                   "gemini_assist", "num_experience", "experience_summary"]
+                   "gemini_assist", "num_experience", "experience_summary", "num_internships", "internship_summary"]
 EVIDENCE_COLUMNS = [
     "github_evidence_details", "verified_project_repositories", "project_repo_match_confidence",
     "experience_evidence_details", "internship_evidence_details", "recent_repositories_count",
@@ -159,6 +159,7 @@ ALL_COLUMNS = (BASE_COLUMNS + SECTION_KEYS + TECH_COLUMNS + PROJECT_COLUMNS + GI
 # The columns of the downloadable output.csv, in this order.
 OUTPUT_COLUMNS = [
     "phone", "resume_link", "num_projects", "project_names", "num_experience", "experience_summary",
+    "num_internships", "internship_summary",
     "tech_skills", "tech_projects", "tech_experience", "tech_internships",
     "tech_certifications", "tech_achievements",
     "github_profile", "repos_count", "github_tech_stack", "project_categories",
@@ -453,6 +454,40 @@ def _fast_pdf(data: bytes) -> tuple[str, list[str]] | None:
         return pdf_parse.pdf_text_and_links(data, MAX_PDF_PAGES)
     except ValueError as e:
         raise ResumeError("parse", f"PDF could not be read: {e}") from None
+
+
+_SKILLS_HEADING = re.compile(r"^[ \t]*(?:(?:technical|key|core)[ \t]+)?skills[ \t]*:?[ \t]*$", re.IGNORECASE | re.MULTILINE)
+# Only full section headings end the list: a one-per-line skill list has short capitalised lines ("DSA", "SQL")
+# that the general section detector takes for headings.
+_AFTER_SKILLS = re.compile(
+    r"^[ \t]*(?:education|(?:work |professional )?experience|internships?|projects|certifications?|achievements|"
+    r"(?:professional )?summary|profile|languages known|hobbies|interests|soft skills|declaration)[ \t]*:?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE)
+
+
+def _skills_block(text: str) -> str:
+    """The lines under a Skills heading, up to the next section heading ("" without a Skills heading)."""
+    heading = _SKILLS_HEADING.search(text)
+    if not heading:
+        return ""
+    rest = text[heading.end():heading.end() + 1500]
+    end = _AFTER_SKILLS.search(rest)
+    return rest[:end.start()] if end else rest
+
+
+def _side_column_skills(data: bytes, matcher: TechnologyMatcher) -> list[str]:
+    """Skills for a PDF whose Skills heading the page layout hid (a side column): looked for again in the PDF's own
+    text order. Empty if that finds nothing."""
+    if not pdf_parse.available():
+        return []
+    try:
+        pool = _get_parse_pool()
+        text = (pool.submit(pdf_parse.pdf_stored_text, data, MAX_PDF_PAGES).result() if pool is not None
+                else pdf_parse.pdf_stored_text(data, MAX_PDF_PAGES))
+    except (ValueError, BrokenProcessPool, OSError, RuntimeError):
+        return []
+    block = _skills_block(_INVISIBLE.sub("", text))
+    return _unique(m.name for m in matcher.find_all("Skills: " + ", ".join(filter(None, map(str.strip, block.splitlines())))))
 
 
 def _ocr_pdf(data: bytes) -> str:
@@ -762,23 +797,31 @@ def _gemini_pdf_text(gemini, data: bytes, warnings: list[str], row: dict) -> str
     return text
 
 
+_INTERNSHIP_ROLE = re.compile(r"\bintern(?:ship)?\b", re.IGNORECASE)
+_COURSE_ROLE = re.compile(r"master ?class|boot ?camp|workshop|webinar|\bcourse\b|certification|virtual experience",
+                          re.IGNORECASE)
+
+
 def fill_experience_columns(row: dict) -> None:
-    """num_experience and experience_summary (one "Role at Company (dates)" per job or internship), from the
-    experience / internship detail columns."""
-    lines = []
+    """num_experience / experience_summary for jobs and num_internships / internship_summary for internships, one
+    "Role at Company (dates)" each, from the experience and internship detail columns. An entry is an internship if
+    it was listed as one or its role says so; courses and workshops are counted as neither."""
+    jobs, internships = [], []
     for column in ("experience_evidence_details", "internship_evidence_details"):
         try:
             entries = json.loads(row.get(column) or "{}").get("experiences", [])
         except (ValueError, AttributeError):
             entries = []
         for entry in entries:
-            title = " at ".join(filter(None, [entry.get("role"), entry.get("company")]))
+            role = str(entry.get("role") or "")
+            title = " at ".join(filter(None, [role, entry.get("company")]))
+            if not title or _COURSE_ROLE.search(role):
+                continue
             dates = entry.get("dates") or " - ".join(filter(None, [entry.get("start_date"), entry.get("end_date")]))
-            if title:
-                kind = " [internship]" if column.startswith("internship") else ""
-                lines.append(title + (f" ({dates})" if dates else "") + kind)
-    row["num_experience"] = len(lines)
-    row["experience_summary"] = "; ".join(lines)
+            internship = column.startswith("internship") or _INTERNSHIP_ROLE.search(role)
+            (internships if internship else jobs).append(title + (f" ({dates})" if dates else ""))
+    row["num_experience"], row["experience_summary"] = len(jobs), "; ".join(jobs)
+    row["num_internships"], row["internship_summary"] = len(internships), "; ".join(internships)
 
 
 def _apply_gemini_experience(row: dict, found: list[dict], matcher: TechnologyMatcher, in_resume: set[str]) -> None:
@@ -826,6 +869,10 @@ def _gemini_projects(gemini, text: str, row: dict, previous: ProjectExtractionRe
     in_resume = {m.name for m in matcher.find_all(text)}
     if answer["experience"] is not None:
         _apply_gemini_experience(row, answer["experience"], matcher, in_resume)
+    # Skills the rules missed (misspelled heading, side column): added to those found, dictionary-matched as always.
+    listed_skills = [m.name for m in matcher.find_all(", ".join(answer["skills"])) if m.name in in_resume]
+    row["tech_skills"] = "; ".join(_unique(
+        [*filter(None, str(row.get("tech_skills", "")).split("; ")), *listed_skills]))
     projects, removed = [], []
     for item in answer["projects"]:
         if internal_projects.find_internal(item["name"]):
@@ -985,6 +1032,9 @@ def process_resume(
                 row["status"], row["error_stage"] = "partial", "match"
                 row["error"] = f"{type(e).__name__}: {str(e)[:150]}"
                 match_rows = []
+
+        if matcher is not None and kind == "pdf" and not row["tech_skills"]:
+            row["tech_skills"] = "; ".join(_side_column_skills(data, matcher))
 
         if extractor is not None:
             try:
@@ -1775,8 +1825,23 @@ def render_jd_ranking(st, df: pd.DataFrame, key: str) -> None:
     render_gemini_review(st, df, results, job, key)
 
 
-REVIEW_COLUMNS = ["rank", "phone", "score", "must_have_matched", "gemini_fit", "gemini_reason", "gemini_strengths",
-                  "gemini_gaps", "missing_skills", "resume_link", "github_profile"]
+REVIEW_COLUMNS = ["final_rank", "phone", "gemini_fit", "gemini_reason", "gemini_strengths", "gemini_gaps",
+                  "must_have_matched", "score", "rank", "missing_skills", "resume_link", "github_profile"]
+REVIEW_POOL_FACTOR = 3        # Gemini reads this many times the wanted number, so a strong profile ranked lower is found
+MAX_REVIEWS = 500
+
+
+def shortlist(reviewed: list[dict], wanted: int) -> list[dict]:
+    """The ``wanted`` best of the reviewed candidates, by Gemini fit. Ties, and candidates Gemini could not review,
+    keep their skill-ranking order (the latter after all reviewed ones)."""
+    def fit(candidate: dict) -> float:
+        try:
+            return float(candidate["gemini_fit"])
+        except (KeyError, TypeError, ValueError):
+            return -1.0
+
+    best = sorted(reviewed, key=lambda c: (-fit(c), c["rank"]))[:wanted]
+    return [{**c, "final_rank": position} for position, c in enumerate(best, 1)]
 
 
 def review_with_gemini(client, candidates: list[dict], rows: list[Mapping], job: str,
@@ -1802,7 +1867,7 @@ def review_with_gemini(client, candidates: list[dict], rows: list[Mapping], job:
         candidate.update(gemini_fit=review["fit_score"], gemini_reason=review["reason"],
                          gemini_strengths=review["strengths"], gemini_gaps=review["gaps"])
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         for done, future in enumerate(as_completed([pool.submit(one, c) for c in out]), 1):
             future.result()
             if progress_cb:
@@ -1811,22 +1876,36 @@ def review_with_gemini(client, candidates: list[dict], rows: list[Mapping], job:
 
 
 def render_gemini_review(st, df: pd.DataFrame, results: list[dict], job: str, key: str) -> None:
-    """Optional button: Gemini reads the top ranked candidates against the job. Nothing is sent until it is pressed."""
+    """Optional button: Gemini reads the best skill matches against the job and picks the top N. Nothing is sent until
+    it is pressed."""
     st.divider()
-    st.markdown("**Gemini review (optional)**")
-    client = gemini_fallback.from_environment(st.secrets)
+    st.markdown("**Shortlist with Gemini (optional)**")
+    client = gemini_fallback.review_client(st.secrets)
     if client is None:
         st.caption("Set GEMINI_API_KEY (environment or Streamlit secrets) to enable the review.")
         return
-    count = int(st.number_input("How many top candidates to review", 1, min(200, len(results)),
-                                min(30, len(results)), key=f"{key}_review_count"))
-    st.caption("Sends the job description and these candidates' projects, experience and skills to Gemini, without "
-               "phone numbers or emails. It is a second opinion: check it before deciding.")
+    left, right = st.columns(2)
+    wanted = int(left.number_input("How many candidates do you want? (top N)", 1, min(MAX_REVIEWS, len(results)),
+                                   min(30, len(results)), key=f"{key}_wanted"))
+    most = min(MAX_REVIEWS, len(results))
+    # the key includes N so that the suggested pool follows it
+    count = int(right.number_input("How many should Gemini read to pick them?", wanted, most,
+                                   min(most, wanted * REVIEW_POOL_FACTOR), key=f"{key}_review_count_{wanted}",
+                                   help="The best skill matches are read. Reading more than you need catches good "
+                                        "profiles that skill matching placed lower."))
     top = results[:count]
+    complete = results[0]["must_have_matched"].split(" of ")[-1]
+    left_out = sum(r["must_have_matched"] == f"{complete} of {complete}" for r in results[count:])
+    if left_out:
+        st.warning(f"{left_out} more candidate(s) have all the must-have skills but will not be read. "
+                   f"Increase the second number to {min(most, count + left_out)} to include them.")
+    st.caption(f"Gemini ({client.model}) reads {count} of {len(results)} candidates, for about "
+               f"${count * 0.0025:.2f} (about double from 2027). It gets the job description and their projects, "
+               "experience and skills, without phone numbers or emails. It is a second opinion: check it before deciding.")
     # a saved review is shown only while the job and the reviewed candidates are the same
     signature = hashlib.sha256(json.dumps([job, [r["resume_link"] for r in top]]).encode()).hexdigest()
     state_key = f"{key}_review"
-    if st.button(f"Review top {count} with Gemini", key=f"{key}_review_button"):
+    if st.button(f"Get top {wanted}", key=f"{key}_review_button"):
         bar = st.progress(0.0, text="Reviewing...")
         reviewed = review_with_gemini(client, top, df.to_dict("records"), job,
                                       lambda done, total: bar.progress(done / total, text=f"{done}/{total} reviewed"))
@@ -1835,15 +1914,17 @@ def render_gemini_review(st, df: pd.DataFrame, results: list[dict], job: str, ke
     saved = st.session_state.get(state_key)
     if not saved or saved[0] != signature:
         return
-    table = pd.DataFrame(saved[1])[REVIEW_COLUMNS]
-    table = table.sort_values("gemini_fit", key=lambda c: pd.to_numeric(c, errors="coerce"), ascending=False,
-                              na_position="last", kind="stable")
-    st.caption("Sorted by Gemini fit; 'rank' is the position from skill matching.")
+    failed = sum(str(c["gemini_reason"]).startswith("Review failed") for c in saved[1])
+    if failed:
+        st.warning(f"Gemini could not review {failed} candidate(s). Press the button again to retry.")
+    table = pd.DataFrame(shortlist(saved[1], wanted))[REVIEW_COLUMNS]
+    st.caption(f"Top {len(table)} by Gemini fit. A few points of difference is effectively a tie; 'rank' is the "
+               "position from skill matching.")
     st.dataframe(table.astype(str), hide_index=True)
-    st.download_button("Download review (.csv)", table_csv_bytes(table, REVIEW_COLUMNS),
-                       file_name="gemini_review.csv", mime="text/csv", key=f"{key}_review_csv")
+    st.download_button("Download shortlist (.csv)", table_csv_bytes(table, REVIEW_COLUMNS),
+                       file_name="shortlist.csv", mime="text/csv", key=f"{key}_review_csv")
     try:
-        st.download_button("Download review (.xlsx)", xlsx_export.dataframe_to_xlsx(table), file_name="gemini_review.xlsx",
+        st.download_button("Download shortlist (.xlsx)", xlsx_export.dataframe_to_xlsx(table), file_name="shortlist.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                            key=f"{key}_review_xlsx")
     except ImportError:

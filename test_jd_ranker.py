@@ -96,5 +96,15 @@ class GeminiReviewTests(unittest.TestCase):
         self.assertIn("Expense Tracker", jd_ranker.candidate_profile({"projects_summary": "Expense Tracker: Django"}))
 
 
+class ShortlistTests(unittest.TestCase):
+    def test_a_strong_candidate_ranked_lower_by_skills_reaches_the_top(self):
+        reviewed = [{"rank": 1, "gemini_fit": 70}, {"rank": 2, "gemini_fit": ""}, {"rank": 3, "gemini_fit": 90},
+                    {"rank": 4, "gemini_fit": 70}]
+        best = app.shortlist(reviewed, 3)
+        self.assertEqual([c["rank"] for c in best], [3, 1, 4])        # ties keep the skill order
+        self.assertEqual([c["final_rank"] for c in best], [1, 2, 3])
+        self.assertEqual(app.shortlist(reviewed, 4)[-1]["rank"], 2)   # an unreviewed candidate comes last
+
+
 if __name__ == "__main__":
     unittest.main()

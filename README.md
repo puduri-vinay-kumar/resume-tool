@@ -103,7 +103,7 @@ and saving drops entries from older detection versions and superseded pushes.
 
 **Gemini (optional).** Set `GEMINI_API_KEY` (environment or Streamlit
 secrets; use a paid-tier key) and tick the sidebar box, or pass `--gemini` to
-`run_batch_cli.py`. Gemini then (1) finds the projects, jobs and internships of
+`run_batch_cli.py`. Gemini then (1) finds the projects, jobs, internships and listed skills of
 every resume, which is more accurate than the rules on unusual layouts, and
 (2) reads PDFs that cannot be read even with OCR. For (1), phone numbers, email
 addresses and LinkedIn links are removed before the text is sent; unreadable PDFs
@@ -113,6 +113,12 @@ the rule-based results are kept. Rows
 that used Gemini are listed in the `gemini_assist` column. `GEMINI_MODEL`
 (default `gemini-3.5-flash-lite`) and `GEMINI_MAX_CALLS` (spend cap, default
 500) tune it.
+
+**Shortlist for a job.** After a run (or on the "Rank saved results" tab with a
+downloaded CSV), enter the must-have skills to rank every candidate for free.
+Optionally, say how many you want: Gemini (`GEMINI_REVIEW_MODEL`, default
+`gemini-3.8-flash`) reads about three times that many of the best matches and
+returns the top ones with reasons.
 
 **Shared cache (Postgres / Neon).** Set `TECH_CACHE_URL` (environment variable,
 `.env`, or Streamlit secrets) to a Postgres connection string and everyone using

@@ -2,8 +2,8 @@
 
 When it is on, Gemini is used for two things:
 
-* **Project and experience extraction**, for every resume: one call in which Gemini lists the projects, jobs and
-  internships written in the resume, which copes with layouts the rules split wrongly. Phone numbers, email addresses
+* **Project, experience and skill extraction**, for every resume: one call in which Gemini lists the projects, jobs,
+  internships and listed skills written in the resume, which copes with layouts the rules split wrongly. Phone numbers, email addresses
   and LinkedIn links are removed from the text before it is sent. Everything returned must be traceable to the resume
   text (a project's name, or a job's company or role, has to appear there); technologies are identified by the local
   dictionary matcher, never taken from the model. Results are tagged ``gemini``. If the call fails, the rule-based
@@ -11,7 +11,8 @@ When it is on, Gemini is used for two things:
 * **Unreadable PDFs** (no text layer and OCR missing/failed): Gemini reads the PDF file and returns its text; the
   normal pipeline then runs on that text. The file is sent as it is (it cannot be redacted).
 
-Configuration: ``GEMINI_API_KEY`` (environment, ``.env`` or Streamlit secrets), optional ``GEMINI_MODEL`` and
+Configuration: ``GEMINI_API_KEY`` (environment, ``.env`` or Streamlit secrets), optional ``GEMINI_MODEL``,
+``GEMINI_REVIEW_MODEL`` (candidate review) and
 ``GEMINI_MAX_CALLS`` (spend cap, default 500; resumes past the cap keep the rule-based projects). Uses the REST API
 through ``requests`` (no SDK). The key is never logged. Use a paid-tier key: free-tier requests may be used to improve
 Google's products.
@@ -40,6 +41,7 @@ __all__ = ["GeminiClient", "GeminiError", "from_environment", "locate", "recover
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+REVIEW_MODEL = "gemini-3.8-flash"     # the candidate review needs more judgement; GEMINI_REVIEW_MODEL overrides it
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MAX_PDF_BYTES = 15 * 1024 * 1024
 MAX_TEXT_CHARS = 60_000
@@ -96,6 +98,14 @@ class GeminiClient:
                     raise GeminiError(last)
             time.sleep(1.5 * attempt)
         raise GeminiError(f"{last} after 3 attempts")
+
+
+def review_client(secrets: Any = None) -> GeminiClient | None:
+    """Like ``from_environment``, with the stronger model used for the candidate review."""
+    client = from_environment(secrets)
+    if client is None:
+        return None
+    return GeminiClient(client._key, model=os.environ.get("GEMINI_REVIEW_MODEL") or REVIEW_MODEL, concurrency=8)
 
 
 def from_environment(secrets: Any = None) -> GeminiClient | None:
@@ -162,8 +172,9 @@ _PROJECTS_SCHEMA = {
             },
             "required": ["role", "company", "is_internship", "description", "technologies"],
         }},
+        "skills": _STRINGS,
     },
-    "required": ["projects", "experience"],
+    "required": ["projects", "experience", "skills"],
 }
 
 _PROMPT = (
@@ -180,7 +191,11 @@ _PROMPT = (
     "'dates' is copied as written, 'description' is one or two sentences of the work done in the resume's own "
     "wording, and 'technologies' lists only tools the resume names for that position. Education, courses, training "
     "programmes, certificates, college clubs and projects are NOT experience. If there is none, return an empty "
-    "list.\n\n"
+    "list.\n"
+    "Finally, list its SKILLS: every technology or technical skill written in the skills section, copied as written. "
+    "That section's heading may be misspelled. In a two-column layout its lines continue at the right-hand end of "
+    "lines that belong to other sections (work experience, projects): follow that column to its end, until the next "
+    "heading in it, so no row of skills is left out. No soft skills.\n\n"
     "RESUME TEXT:\n"
 )
 
@@ -218,7 +233,7 @@ def recover_projects(client: GeminiClient, text: str) -> list[dict]:
 
 
 def recover_resume(client: GeminiClient, text: str) -> dict:
-    """``{"projects": [...], "experience": [...] or None}`` found in ``text`` (sent redacted), verified against it.
+    """``{"projects": [...], "experience": [...] or None, "skills": [...]}`` found in ``text`` (sent redacted), verified against it.
     Raises GeminiError, also when the model named projects but none of them is in the text.
 
     Each project: ``{"name", "description", "technologies" (as listed by the model), "dates"}``; each experience:
@@ -248,7 +263,9 @@ def recover_resume(client: GeminiClient, text: str) -> dict:
             break
     if raw and not projects:
         raise GeminiError("none of the returned project names is in the resume text")
-    return {"projects": projects, "experience": _verified_experience(result, text)}
+    skills = _strings(result.get("skills")) if isinstance(result, dict) else []
+    return {"projects": projects, "experience": _verified_experience(result, text),
+            "skills": [s for s in skills if locate(s, text)]}
 
 
 def _verified_experience(result: Any, text: str) -> list[dict] | None:

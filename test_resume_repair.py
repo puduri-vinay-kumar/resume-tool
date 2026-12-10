@@ -44,6 +44,15 @@ class PdfTextRepairTests(unittest.TestCase):
             self.assertEqual(app._repair_pdf_text(b"pdf", "Py\u200bthon"), ("Python", ""))
 
 
+class SideColumnSkillTests(unittest.TestCase):
+    def test_the_whole_one_per_line_list_is_taken_up_to_the_next_heading(self):
+        text = "SUMMARY\nDeveloper\nSKILLS\nPython\nSQL\nDSA\nReact.js\nEDUCATION\nB.Tech Java\n"
+        self.assertEqual(app._skills_block(text).split(), ["Python", "SQL", "DSA", "React.js"])
+
+    def test_no_skills_heading_gives_nothing(self):
+        self.assertEqual(app._skills_block("I have good communication skills\nPython\n"), "")
+
+
 class ProjectRepositoryTests(unittest.TestCase):
     def test_subtitle_does_not_hide_the_repository(self):
         result = match("SkillMarket – Skill & Career Analysis Platform", "Skill-Market")
