@@ -51,6 +51,7 @@ import requests
 import candidate_ranker
 import experience_extractor
 import internal_projects
+import jd_ranker
 import project_repo_matcher
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "app"))
@@ -60,7 +61,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "app"))
 REQUIRED_MODULES = (
     "section_detector", "technology_matcher", "project_extractor", "github_profile", "github_enricher", "analyzer",
     "resume", "xlsx_export", "sheet_cells", "pdf_parse", "pdf_ocr", "candidate_ranker", "experience_extractor",
-    "project_repo_matcher", "gemini_fallback",
+    "project_repo_matcher", "gemini_fallback", "jd_ranker",
 )
 _here = Path(__file__).resolve().parent
 _missing = [f"{name}.py" for name in REQUIRED_MODULES
@@ -733,45 +734,48 @@ def _gemini_pdf_text(gemini, data: bytes, warnings: list[str], row: dict) -> str
 
 def _gemini_projects(gemini, text: str, row: dict, previous: ProjectExtractionResult | None,
                      matcher: TechnologyMatcher) -> ProjectExtractionResult | None:
-    """Projects for a resume where the rules found none. Returns the new result, or ``previous`` unchanged.
+    """Projects as listed by Gemini, replacing the rule-based ``previous`` result; ``previous`` if the call fails.
 
     Gemini only names and describes projects (each must appear in ``text``); technologies come from the local
-    dictionary matcher. Everything is flagged for review and tagged ``gemini``.
+    dictionary matcher and must also be found in the resume. Results are tagged ``gemini``.
     """
     try:
         found = gemini_fallback.recover_projects(gemini, text)
     except gemini_fallback.GeminiError as exc:
         row["warnings"] = "; ".join(filter(None, [row["warnings"], f"gemini:projects_failed ({exc})"]))
         return previous
+    in_resume = {m.name for m in matcher.find_all(text)}
     projects, removed = [], []
-    lowered = text.lower()
     for item in found:
         if internal_projects.find_internal(item["name"]):
             removed.append(item["name"])
             continue
         listed = item["technologies"]
         blob = "\n".join([item["name"], item["description"], ", ".join(listed)])
-        names = _unique(m.name for m in matcher.find_all(blob))
+        names = _unique(m.name for m in matcher.find_all(blob) if m.name in in_resume)
         unknown = [t for t in listed if not matcher.find_all(t)]
-        at = lowered.find(item["name"].lower())
+        start, end = gemini_fallback.locate(item["name"], text)
         projects.append(project_extractor.Project(
             name=item["name"], description=item["description"], technologies=names, technology_details=[],
             unrecognized_technologies=unknown, dates=item["dates"], links=[], title_style="gemini",
-            boundary_reasons=["gemini"], needs_review=True, review_reasons=["gemini_recovered"],
-            notes=["offsets_refer_to_full_text"], start=at, end=at + len(item["name"]) if at >= 0 else -1,
-            name_start=at, name_end=at + len(item["name"]) if at >= 0 else -1,
+            boundary_reasons=["gemini"], needs_review=False, review_reasons=[],
+            notes=["offsets_refer_to_full_text"], start=start, end=end, name_start=start, name_end=end,
         ))
     if removed:
-        row["internal_projects"] = "; ".join(filter(None, [row.get("internal_projects", ""), *removed]))
-    if not projects:
-        return previous
-    result = ProjectExtractionResult(projects, ["gemini_recovered_projects"], "")
+        known = filter(None, str(row.get("internal_projects", "")).split("; "))
+        unique: dict[str, str] = {}
+        for name in [*known, *removed]:          # the rules and Gemini may word the same project differently
+            unique.setdefault(internal_projects.find_internal(name) or name.lower(), name)
+        row["internal_projects"] = "; ".join(unique.values())
+    result = ProjectExtractionResult(projects, ["gemini_projects"], "")
     if previous is None and row["error_stage"] == "projects":   # the extractor had failed; Gemini recovered it
         row["warnings"] = "; ".join(filter(None, [row["warnings"], f"projects:extractor_failed ({row['error']})"]))
         row["status"], row["error_stage"], row["error"] = "ok", "", ""
+    else:   # the rule-based warnings describe a result that is being replaced
+        row["warnings"] = "; ".join(w for w in str(row["warnings"]).split("; ") if w and not w.startswith("projects:"))
     fill_project_columns(row, result)
-    # No Projects section was detected, so the section-based tech_projects column is empty or incomplete:
-    # add the recovered projects' (dictionary-matched) technologies so filters and ranking see them.
+    # The Projects section may be missed or cut short by the rules: add the listed projects' (dictionary-matched)
+    # technologies so filters and ranking see them.
     row["tech_projects"] = "; ".join(_unique(
         [*filter(None, str(row.get("tech_projects", "")).split("; ")), *(t for p in projects for t in p.technologies)]))
     _mark_gemini(row, "projects")
@@ -914,8 +918,8 @@ def process_resume(
                 row["status"], row["error_stage"] = "partial", "projects"
                 row["error"] = f"{type(e).__name__}: {str(e)[:150]}"
                 project_result = None
-            # Rules found no projects (or failed): Gemini, when configured, lists the projects written in the text.
-            if gemini is not None and text.strip() and (project_result is None or not project_result.projects):
+            # Gemini, when switched on, lists the projects; the rule-based result above is the fallback if it fails.
+            if gemini is not None and text.strip():
                 project_result = _gemini_projects(gemini, text, row, project_result, matcher or extractor.matcher)
         if matcher is not None:
             for section_key, column in (("experience", "experience_evidence_details"),
@@ -1495,6 +1499,137 @@ def render_candidate_ranking(st, df: pd.DataFrame, include_diag: bool, excel_pho
     return ranked
 
 
+def render_jd_ranking(st, df: pd.DataFrame, key: str) -> None:
+    """Rank the candidates in ``df`` against skills typed in or picked from a job description."""
+    matcher = TechnologyMatcher()
+    jd_key, must_key, good_key = f"{key}_jd", f"{key}_must", f"{key}_good"
+    st.text_area("Job description (optional)", key=jd_key, height=150,
+                 placeholder="Paste the JD here, then click 'Pick skills from JD'")
+
+    def pick_skills() -> None:
+        must, good = jd_ranker.skills_from_jd(st.session_state.get(jd_key, ""), matcher)
+        st.session_state[must_key], st.session_state[good_key] = ", ".join(must), ", ".join(good)
+
+    st.button("Pick skills from JD", key=f"{key}_pick", on_click=pick_skills)
+    must_text = st.text_area("Must-have skills", key=must_key, height=70,
+                             placeholder="Python, Django or FastAPI, SQL",
+                             help="Separate skills with commas. Write 'Django or FastAPI' when either one is fine.")
+    good_text = st.text_area("Good-to-have skills", key=good_key, height=70, placeholder="Docker, AWS")
+    with st.expander("How the score works"):
+        st.write("Candidates with more must-have skills come first. Among those, the score is higher when a skill "
+                 "is shown in more places. Change how much each place counts:")
+        labels = {"experience": "Work experience / internship", "projects": "Projects", "github": "GitHub code",
+                  "listed": "Mentioned on resume"}
+        weights = {
+            source: column.number_input(labels[source], 0, 100, jd_ranker.DEFAULT_WEIGHTS[source], key=f"{key}_{source}")
+            for source, column in zip(labels, st.columns(len(labels)))
+        }
+    must, unknown_must = jd_ranker.parse_skills(must_text, matcher)
+    good, unknown_good = jd_ranker.parse_skills(good_text, matcher)
+    if unknown := unknown_must + unknown_good:
+        st.warning("Not in the skills dictionary, so ignored: " + ", ".join(unknown))
+    if not must:
+        st.info("Enter at least one must-have skill to see the ranking.")
+        return
+    try:
+        results = jd_ranker.rank(df.to_dict("records"), must, good, matcher, weights)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    if not results:
+        st.info("There are no readable resumes to rank.")
+        return
+    ranked = pd.DataFrame(results, columns=jd_ranker.RESULT_COLUMNS)
+    everything = sum(r["must_have_matched"] == f"{len(must)} of {len(must)}" for r in results)
+    st.write(f"**{len(ranked)}** candidates ranked. **{everything}** have all {len(must)} must-have skills.")
+    st.dataframe(ranked, hide_index=True)
+    st.download_button("Download ranking (.csv)", table_csv_bytes(ranked, jd_ranker.RESULT_COLUMNS),
+                       file_name="jd_ranking.csv", mime="text/csv", key=f"{key}_csv")
+    try:
+        st.download_button("Download ranking (.xlsx)", xlsx_export.dataframe_to_xlsx(ranked), file_name="jd_ranking.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=f"{key}_xlsx")
+    except ImportError:
+        pass
+    job = st.session_state.get(jd_key, "").strip() or (
+        f"Must-have skills: {must_text}\nGood-to-have skills: {good_text}")
+    render_gemini_review(st, df, results, job, key)
+
+
+REVIEW_COLUMNS = ["rank", "phone", "score", "must_have_matched", "gemini_fit", "gemini_reason", "gemini_strengths",
+                  "gemini_gaps", "missing_skills", "resume_link", "github_profile"]
+
+
+def review_with_gemini(client, candidates: list[dict], rows: list[Mapping], job: str,
+                       progress_cb: Callable[[int, int], None] | None = None) -> list[dict]:
+    """``candidates`` (ranking results) with Gemini's fit score, reason, strengths and gaps; order unchanged.
+
+    A failed call leaves that candidate's fit empty and puts the error in ``gemini_reason``.
+    """
+    by_key = {(str(r.get("phone", "")), str(r.get("resume_link", ""))): r for r in rows}
+    out = [dict(c, gemini_fit="", gemini_reason="", gemini_strengths="", gemini_gaps="") for c in candidates]
+
+    def one(candidate: dict) -> None:
+        row = by_key.get((str(candidate["phone"]), str(candidate["resume_link"])), {})
+        profile = jd_ranker.candidate_profile(row)
+        if not profile:
+            candidate["gemini_reason"] = "Not reviewed: no projects, experience or skills to read"
+            return
+        try:
+            review = gemini_fallback.review_candidate(client, job, profile)
+        except gemini_fallback.GeminiError as exc:
+            candidate["gemini_reason"] = f"Review failed: {exc}"
+            return
+        candidate.update(gemini_fit=review["fit_score"], gemini_reason=review["reason"],
+                         gemini_strengths=review["strengths"], gemini_gaps=review["gaps"])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for done, future in enumerate(as_completed([pool.submit(one, c) for c in out]), 1):
+            future.result()
+            if progress_cb:
+                progress_cb(done, len(out))
+    return out
+
+
+def render_gemini_review(st, df: pd.DataFrame, results: list[dict], job: str, key: str) -> None:
+    """Optional button: Gemini reads the top ranked candidates against the job. Nothing is sent until it is pressed."""
+    st.divider()
+    st.markdown("**Gemini review (optional)**")
+    client = gemini_fallback.from_environment(st.secrets)
+    if client is None:
+        st.caption("Set GEMINI_API_KEY (environment or Streamlit secrets) to enable the review.")
+        return
+    count = int(st.number_input("How many top candidates to review", 1, min(200, len(results)),
+                                min(30, len(results)), key=f"{key}_review_count"))
+    st.caption("Sends the job description and these candidates' projects, experience and skills to Gemini, without "
+               "phone numbers or emails. It is a second opinion: check it before deciding.")
+    top = results[:count]
+    # a saved review is shown only while the job and the reviewed candidates are the same
+    signature = hashlib.sha256(json.dumps([job, [r["resume_link"] for r in top]]).encode()).hexdigest()
+    state_key = f"{key}_review"
+    if st.button(f"Review top {count} with Gemini", key=f"{key}_review_button"):
+        bar = st.progress(0.0, text="Reviewing...")
+        reviewed = review_with_gemini(client, top, df.to_dict("records"), job,
+                                      lambda done, total: bar.progress(done / total, text=f"{done}/{total} reviewed"))
+        bar.empty()
+        st.session_state[state_key] = (signature, reviewed)
+    saved = st.session_state.get(state_key)
+    if not saved or saved[0] != signature:
+        return
+    table = pd.DataFrame(saved[1])[REVIEW_COLUMNS]
+    table = table.sort_values("gemini_fit", key=lambda c: pd.to_numeric(c, errors="coerce"), ascending=False,
+                              na_position="last", kind="stable")
+    st.caption("Sorted by Gemini fit; 'rank' is the position from skill matching.")
+    st.dataframe(table.astype(str), hide_index=True)
+    st.download_button("Download review (.csv)", table_csv_bytes(table, REVIEW_COLUMNS),
+                       file_name="gemini_review.csv", mime="text/csv", key=f"{key}_review_csv")
+    try:
+        st.download_button("Download review (.xlsx)", xlsx_export.dataframe_to_xlsx(table), file_name="gemini_review.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           key=f"{key}_review_xlsx")
+    except ImportError:
+        pass
+
+
 # --------------------------------------------------------------------------- #
 # Streamlit UI
 # --------------------------------------------------------------------------- #
@@ -1582,8 +1717,8 @@ def main() -> None:
             help="Adds repos_count, github_tech_stack and project_categories. The profile column is filled either way.",
         )
         scan_method = st.selectbox(
-            "Repository scan method", ("clone", "api"),
-            format_func={"clone": "Git clone", "api": "GitHub API (token)"}.__getitem__,
+            "Repository scan method", ("api", "clone"),
+            format_func={"api": "GitHub API (token)", "clone": "Git clone"}.__getitem__,
             help="Git clone requires Git installed. GitHub API uses a token to fetch only the file tree and "
                  "selected files. API scans use API quota for repository contents as well as listing.",
         )
@@ -1641,23 +1776,37 @@ def main() -> None:
         )
         gemini_client = gemini_fallback.from_environment(st.secrets)
         use_gemini = st.checkbox(
-            "Gemini fallback for unreadable resumes and 0-project resumes", value=False,
+            "Use Gemini to find projects (and read unreadable PDFs)", value=gemini_client is not None,
             disabled=gemini_client is None,
-            help="Rules always run first. Only when a PDF cannot be read, or the rules find no projects, the resume "
-                 "text is sent to Gemini (paid API key: not used for training). Results are flagged for review and "
-                 "listed in the gemini_assist column. Needs GEMINI_API_KEY in the environment or Streamlit secrets.",
+            help="More accurate project names and counts. Every resume's text is sent to Gemini with phone numbers, "
+                 "emails and LinkedIn links removed (unreadable PDFs are sent as files). Use a paid API key. If a call "
+                 "fails, the rule-based result is kept. Needs GEMINI_API_KEY in the environment or Streamlit secrets.",
         )
         if gemini_client is None:
-            st.caption("Set GEMINI_API_KEY (environment or Streamlit secrets) to enable the Gemini fallback.")
+            st.caption("Set GEMINI_API_KEY (environment or Streamlit secrets) to enable Gemini.")
         st.caption(f"section_detector: `{section_detector.__file__}`")
         st.caption(f"technology_matcher: `{technology_matcher.__file__}`")
         st.caption(f"project_extractor: `{project_extractor.__file__}`")
         st.caption("Detector, matcher and extractor are rebuilt on every run, so edits to the modules "
                    "or the dictionary JSON files are picked up.")
 
-    tab_paste, tab_csv = st.tabs(["Paste list", "Upload CSV"])
+    tab_paste, tab_csv, tab_rank = st.tabs(["Paste list", "Upload CSV", "Rank saved results"])
     paste_entries: list[tuple[str, str]] = []
     csv_entries: list[tuple[str, str]] = []
+
+    with tab_rank:
+        st.caption("Rank candidates from a results CSV you downloaded earlier, without analysing them again.")
+        saved = st.file_uploader("Results CSV", type=["csv"], key="saved_results")
+        if saved is not None:
+            try:
+                previous = pd.read_csv(saved, dtype=str, keep_default_na=False)
+            except Exception as e:
+                st.error(f"Could not read CSV: {e}")
+            else:
+                if {"tech_skills", "tech_projects"} <= set(previous.columns):
+                    render_jd_ranking(st, previous, "saved")
+                else:
+                    st.error("This is not a results file from this tool. Upload the output CSV, not the input list.")
 
     with tab_paste:
         pasted = st.text_area(
@@ -1856,9 +2005,14 @@ def main() -> None:
                    f"{sum(info.analysis_failures for info in github_infos)} failed. "
                    "Shared repositories are scanned once. Deferred repositories are awaiting analysis.")
 
-    ranked = render_candidate_ranking(st, df, include_diag, excel_phone)
-    if ranked is not None:
-        df = ranked
+    st.divider()
+    if st.checkbox("Rank candidates for a job (optional)"):
+        render_jd_ranking(st, df, "run")
+
+    if st.checkbox("Show advanced ranking (P1 / P2 / P3)"):
+        ranked = render_candidate_ranking(st, df, include_diag, excel_phone)
+        if ranked is not None:
+            df = ranked
 
     st.download_button(
         "Download .csv (data only)", data=output_csv_bytes(df, include_diag, excel_phone), file_name="output.csv",

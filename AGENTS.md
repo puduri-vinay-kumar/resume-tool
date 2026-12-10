@@ -24,7 +24,8 @@ directory.
 | `project_extractor.py` | Project boundary detection and per-project technology attribution. |
 | `resume.py`, `pdf_parse.py` | Downloading and PDF/DOCX/text extraction helpers. |
 | `pdf_ocr.py` | Optional OCR (RapidOCR) for scanned PDFs with no text layer. Input-layer fallback only: matching, section detection and project extraction stay rule-based. Tested in `test_pdf_ocr.py`. |
-| `gemini_fallback.py` | Optional Gemini (REST) fallback for unreadable PDFs and resumes where the rules find 0 projects. Tested in `test_gemini_fallback.py` (no network). |
+| `jd_ranker.py` | Ranks extracted candidates against must-have / good-to-have skills (typed or picked from a JD) using experience, project, GitHub and listed-skill evidence. Tested in `test_jd_ranker.py`. |
+| `gemini_fallback.py` | Optional Gemini (REST) project extraction for every resume, and reading of unreadable PDFs. Tested in `test_gemini_fallback.py` (no network). |
 | `run_batch_cli.py` | Chunked, resumable command-line batch runner (low memory; no Streamlit). |
 | `github_profile.py`, `github_enricher.py`, `analyzer.py` | GitHub-profile discovery and repository technology analysis. |
 | `profile_filter.py`, `filter_panel.py` | DataFrame filtering and Streamlit filter controls. |
@@ -78,9 +79,10 @@ Machine Learning). Keep rules narrow: a rule that fires for most candidates
 - Use Python type hints and keep public APIs documented through module
   docstrings and `__all__` where present.
 - Do not introduce an LLM/ML dependency for core matching or extraction. The one sanctioned exception is the
-  optional `gemini_fallback.py` (owner-approved): it runs only after the rules fail (unreadable PDF, or 0 projects),
-  is off unless `GEMINI_API_KEY` is set and the sidebar/`--gemini` option is on, never overrides a rule result, and
-  its output is verified against the resume text, flagged `needs_review`, and tagged in `gemini_assist`. Core modules
+  optional `gemini_fallback.py` (owner-approved): it is off unless `GEMINI_API_KEY` is set and the sidebar/`--gemini`
+  option is on. When on, it finds the projects of every resume (contact details redacted; the rule result is kept if
+  the call fails) and reads unreadable PDFs. Its output is verified against the resume text and tagged in
+  `gemini_assist`. Core modules
   must not import it. Technologies stay dictionary-matched. Use a paid-tier key; keep it in env/secrets only.
 - `SectionResult`, `ProjectExtractionResult`, and matching data classes expose
   richer metadata than their simple dictionary forms. Maintain backwards-

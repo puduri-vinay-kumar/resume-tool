@@ -1,4 +1,4 @@
-"""Gemini fallback: only used when the rules fail; verified, flagged output; no network (the client is faked)."""
+"""Gemini project extraction and unreadable-PDF reading; verified output; no network (the client is faked)."""
 import json
 import unittest
 from contextlib import ExitStack
@@ -15,6 +15,9 @@ NO_PROJECT_SECTION = (
     "Asha Rao\nSKILLS\nPython, Django\nEXPERIENCE\nBuilt Library Portal using Django and PostgreSQL for a college.\n"
 )
 WITH_PROJECTS = "SKILLS\nPython\nPROJECTS\nExpense Tracker\nBuilt with Django and PostgreSQL.\n"
+
+
+TRACKER = [{"name": "Expense Tracker", "description": "", "technologies": [], "dates": ""}]
 
 
 class FakeGemini:
@@ -52,8 +55,7 @@ class ProjectRecoveryTests(unittest.TestCase):
         self.assertEqual(row["num_projects"], 1)                       # the invented one was dropped
         self.assertEqual(row["project_names"], "Library Portal")
         self.assertEqual(row["gemini_assist"], "projects")
-        self.assertTrue(row["projects_needs_review"])
-        self.assertIn("gemini_recovered_projects", row["warnings"])
+        self.assertIn("gemini_projects", row["warnings"])
         project = json.loads(row["projects_json"])["projects"][0]
         self.assertEqual(set(project["technologies"]), {"Django", "PostgreSQL"})   # from the dictionary, not the model
         self.assertEqual(project["unrecognized_technologies"], ["Zorbo"])
@@ -62,12 +64,40 @@ class ProjectRecoveryTests(unittest.TestCase):
         self.assertEqual(set(row["tech_projects"].split("; ")), {"Django", "PostgreSQL"})   # filters read this column
         self.assertEqual(row["tech_experience"], "Django; PostgreSQL")                      # section columns untouched
 
-    def test_rules_result_is_never_overridden(self):
-        fake = FakeGemini(projects=[{"name": "Other", "description": "", "technologies": [], "dates": ""}])
-        item = run(WITH_PROJECTS, fake)
-        self.assertEqual(fake.calls, 0)
+    def test_gemini_replaces_the_rule_result(self):
+        fake = FakeGemini(projects=[{"name": "Expense Tracker", "description": "", "technologies": ["Django"],
+                                     "dates": ""}])
+        text = WITH_PROJECTS + "PERSONAL TRAITS\nAdaptability\n"
+        item = run(text, fake)
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(item.row["project_names"], "Expense Tracker")
+        self.assertEqual(item.row["gemini_assist"], "projects")
+
+    def test_an_empty_answer_means_no_projects(self):
+        item = run(WITH_PROJECTS, FakeGemini(projects=[]))
+        self.assertEqual(item.row["num_projects"], 0)
+
+    def test_failure_keeps_the_projects_found_by_the_rules(self):
+        item = run(WITH_PROJECTS, FakeGemini(error="HTTP 503 after 3 attempts"))
         self.assertEqual(item.row["project_names"], "Expense Tracker")
         self.assertEqual(item.row["gemini_assist"], "")
+
+    def test_only_invented_names_keeps_the_rule_result(self):
+        fake = FakeGemini(projects=[{"name": "Invented Rocket Game", "description": "", "technologies": [], "dates": ""}])
+        item = run(WITH_PROJECTS, fake)
+        self.assertEqual(item.row["project_names"], "Expense Tracker")
+        self.assertIn("gemini:projects_failed", item.row["warnings"])
+
+    def test_names_match_text_that_lost_its_spaces(self):
+        fake = FakeGemini(projects=[{"name": "Weather Dashboard", "description": "", "technologies": [], "dates": ""}])
+        item = run("PROJECTS\nWeatherDashboard\nBuilt with Django.\n", fake)
+        project = item.project_result.projects[0]
+        self.assertEqual(item.text[project.name_start:project.name_end], "WeatherDashboard")
+
+    def test_contact_details_are_not_sent(self):
+        sent = gemini_fallback.redact(
+            "Asha +91 98765-43210 asha.rao@example.com https://www.linkedin.com/in/asha 2021 - 2025")
+        self.assertEqual(sent, "Asha [phone] [email] [linkedin] 2021 - 2025")
 
     def test_gemini_failure_keeps_the_rule_result_and_adds_a_warning(self):
         item = run(NO_PROJECT_SECTION, FakeGemini(error="HTTP 503 after 3 attempts"))
@@ -88,26 +118,27 @@ class ProjectRecoveryTests(unittest.TestCase):
 
 class UnreadablePdfTests(unittest.TestCase):
     def test_gemini_reads_a_pdf_when_ocr_cannot(self):
-        fake = FakeGemini(pdf_text=WITH_PROJECTS)
+        fake = FakeGemini(pdf_text=WITH_PROJECTS, projects=TRACKER)
         err = app.ResumeError("empty_text", "No extractable text")
         item = run("x", fake, kind="pdf", _fast_pdf=MagicMock(return_value=("  ", [])), _ocr_pdf=MagicMock(side_effect=err))
         self.assertEqual(item.row["status"], "ok")
         self.assertIn("gemini:text_from_unreadable_pdf", item.row["warnings"])
-        self.assertEqual(item.row["gemini_assist"], "text")
-        self.assertEqual(item.row["project_names"], "Expense Tracker")      # rules ran on Gemini's text
+        self.assertEqual(item.row["gemini_assist"], "text+projects")
+        self.assertEqual(item.row["project_names"], "Expense Tracker")
 
     def test_corrupt_pdf_goes_to_gemini_too(self):
         err = app.ResumeError("parse", "PDF could not be read")
-        item = run("x", FakeGemini(pdf_text=WITH_PROJECTS), kind="pdf", _fast_pdf=MagicMock(side_effect=err))
+        fake = FakeGemini(pdf_text=WITH_PROJECTS, projects=TRACKER)
+        item = run("x", fake, kind="pdf", _fast_pdf=MagicMock(side_effect=err))
         self.assertEqual(item.row["status"], "ok")
-        self.assertEqual(item.row["gemini_assist"], "text")
+        self.assertEqual(item.row["gemini_assist"], "text+projects")
 
     def test_ocr_is_tried_before_gemini(self):
-        fake = FakeGemini(pdf_text="should not be used")
+        fake = FakeGemini(pdf_text="should not be used", projects=TRACKER)
         item = run("x", fake, kind="pdf", _fast_pdf=MagicMock(return_value=("", [])),
                    _ocr_pdf=MagicMock(return_value=WITH_PROJECTS))
-        self.assertEqual(fake.calls, 0)
-        self.assertEqual(item.row["gemini_assist"], "")
+        self.assertEqual(fake.calls, 1)                                      # projects only, no PDF read
+        self.assertEqual(item.row["gemini_assist"], "projects")
 
     def test_failed_gemini_keeps_the_original_error(self):
         err = app.ResumeError("empty_text", "No extractable text")

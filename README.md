@@ -3,7 +3,7 @@
 ## GitHub repository scheduling
 
 Under **GitHub → Repository scan method**, choose **Git clone** or **GitHub API
-(token)**. Git clone is the default and needs Git installed. API mode fetches the default branch
+(token)**. The GitHub API is the default and needs a token; Git clone needs Git installed. API mode fetches the default branch
 file tree and the selected manifests and source files through GitHub's API.
 API mode reads the file tree with one REST request and the selected files in
 batches of up to 40 per GraphQL request, so a repository usually costs 2 requests.
@@ -101,15 +101,17 @@ The repository cache is a local SQLite database (`tech-cache.db`; an old
 and saving drops entries from older detection versions and superseded pushes.
 `TECH_CACHE_PATH` moves the file.
 
-**Gemini fallback (optional).** Set `GEMINI_API_KEY` (environment or Streamlit
+**Gemini (optional).** Set `GEMINI_API_KEY` (environment or Streamlit
 secrets; use a paid-tier key) and tick the sidebar box, or pass `--gemini` to
-`run_batch_cli.py`. The rules always run first. Gemini is called only for
-(1) PDFs that cannot be read even with OCR (it transcribes the PDF, then the
-normal rules run on that text) and (2) resumes where the rules found 0 projects
-(it names the projects written in the text; each name must appear in the resume,
-technologies still come from the dictionary). These rows are flagged for review
-and listed in the `gemini_assist` column. `GEMINI_MODEL` (default
-`gemini-3.5-flash-lite`) and `GEMINI_MAX_CALLS` (spend cap, default 500) tune it.
+`run_batch_cli.py`. Gemini then (1) finds the projects of every resume, which is
+more accurate than the rules on unusual layouts, and (2) reads PDFs that cannot
+be read even with OCR. For project finding, phone numbers, email addresses and
+LinkedIn links are removed before the text is sent; unreadable PDFs are sent as
+files. Each project name must appear in the resume and technologies still come
+from the dictionary. If a call fails, the rule-based projects are kept. Rows
+that used Gemini are listed in the `gemini_assist` column. `GEMINI_MODEL`
+(default `gemini-3.5-flash-lite`) and `GEMINI_MAX_CALLS` (spend cap, default
+500) tune it.
 
 **Shared cache (Postgres / Neon).** Set `TECH_CACHE_URL` (environment variable,
 `.env`, or Streamlit secrets) to a Postgres connection string and everyone using

@@ -1,7 +1,7 @@
 """Run a resume CSV from the command line in small chunks (low memory, no browser).
 
     python run_batch_cli.py input.csv output.csv [--chunk 100] [--workers 4] [--phone-col phone] [--link-col resume_link]
-                            [--github] [--scan-method clone|api|hybrid]
+                            [--github] [--scan-method hybrid|api|clone]
 
 Each chunk is processed, appended to ``output.csv`` and freed, so a 1000-row file never sits in memory at once
 (with ``--github`` the GitHub analysis of one chunk overlaps the reading of the next). Rerun the same command to resume: rows whose
@@ -10,7 +10,8 @@ error) are always written so failures can be re-run from the output file.
 
 ``--github`` also analyses each resume's GitHub account (repos_count, github_tech_stack, project_categories,
 evidence columns) with the same code as the Streamlit UI. Tokens come from .streamlit/secrets.toml
-(GITHUB_TOKENS / GITHUB_TOKEN) or the GITHUB_TOKEN environment variable; ``--scan-method clone`` needs Git.
+(GITHUB_TOKENS / GITHUB_TOKEN) or the GITHUB_TOKEN environment variable. The default scan method uses the GitHub
+API and needs a token; without one use ``--scan-method clone`` (needs Git).
 Repository results are cached in tech-cache.json, so reruns are cheap.
 """
 from __future__ import annotations
@@ -72,13 +73,14 @@ def main() -> int:
     ap.add_argument("--phone-col", default="phone")
     ap.add_argument("--link-col", default="resume_link")
     ap.add_argument("--github", action="store_true", help="also analyse each resume's GitHub repositories")
-    ap.add_argument("--scan-method", choices=("clone", "api", "hybrid"), default="clone")
+    ap.add_argument("--scan-method", choices=("api", "hybrid", "clone"), default="hybrid",
+                    help="hybrid (default): GitHub API, switching to Git clone when the quota runs low")
     ap.add_argument("--github-parallel", type=int, default=github_enricher.DEFAULT_PARALLEL_GITHUB_REQUESTS)
     ap.add_argument("--max-repos", type=int, default=github_enricher.MAX_REPOS_PER_ACCOUNT)
     ap.add_argument("--initial-repos", type=int, default=15, help="repositories analysed first per candidate")
     ap.add_argument("--all-profiles", action="store_true", help="merge every GitHub account found, not just the best")
     ap.add_argument("--gemini", action="store_true",
-                    help="Gemini fallback for unreadable PDFs and resumes with 0 projects (needs GEMINI_API_KEY)")
+                    help="use Gemini to find projects and read unreadable PDFs (needs GEMINI_API_KEY)")
     args = ap.parse_args()
 
     gemini = None
@@ -88,7 +90,7 @@ def main() -> int:
         gemini = gemini_fallback.from_environment(st.secrets)
         if gemini is None:
             sys.exit("--gemini needs GEMINI_API_KEY (environment or .streamlit/secrets.toml).")
-        print(f"Gemini fallback ON (model {gemini.model}, max {gemini.max_calls} calls)")
+        print(f"Gemini ON (model {gemini.model}, max {gemini.max_calls} calls)")
 
     src = pd.read_csv(args.input, dtype=str, keep_default_na=False)
     for col in (args.phone_col, args.link_col):
