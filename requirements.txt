@@ -14,8 +14,10 @@ xlsxwriter>=3.1        # formatted output.xlsx download (the CSV download works 
 # --- GitHub columns (github_enricher.py) ---
 # Both scan methods need network access. Clone mode also needs `git` on PATH.
 # python-dotenv>=1.0    # optional: read GITHUB_TOKEN from a .env file
+psycopg[binary]>=3.1    # shared repository cache in Postgres (Neon); only used when TECH_CACHE_URL is set
 
 # --- optional ---
+# rapidocr-onnxruntime>=1.4  # OCR for scanned/image-only PDFs (pdf_ocr.py); without it they fail with "No extractable text". RESUME_OCR=0 disables it
 # flashtext>=2.7        # alternative matching engine: TechnologyMatcher(engine="flashtext")
 # pytest>=8.0           # tests are plain unittest; pytest also collects them
 # reportlab>=4.0        # only for the PDF-link test in tests/test_github_enricher.py (skipped if missing)

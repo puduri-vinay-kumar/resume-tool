@@ -112,7 +112,16 @@ _NOT_A_USERNAME_WORDS = frozenset({
     # words that follow "GitHub -" in a description line ("GitHub - Developed REST APIs", "GitHub: version control")
     "developed", "used", "using", "version", "control", "hosting", "collaboration", "source", "open", "managed",
     "maintained", "code", "copilot", "desktop", "cli", "flow", "workflow", "workflows", "repos",
+    # places, dates and availability that follow "GitHub:" in a contact line ("GitHub: Mumbai, Maharashtra | 2026")
+    "mumbai", "delhi", "newdelhi", "bangalore", "bengaluru", "hyderabad", "pune", "chennai", "kolkata", "ahmedabad",
+    "surat", "jaipur", "lucknow", "indore", "nagpur", "noida", "gurgaon", "gurugram", "chandigarh", "bhopal",
+    "vadodara", "kochi", "coimbatore", "mysore", "mangalore", "india", "remote", "onsite", "gujarat", "maharashtra",
+    "karnataka", "telangana", "rajasthan", "kerala", "haryana", "punjab", "present", "current", "till", "now",
+    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november",
+    "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
 })
+# A year or a short number is a date next to the word GitHub, never a username.
+_NUMERIC_NAME = re.compile(r"\d{1,6}")
 
 _URL = re.compile(
     r"(?<![A-Za-z0-9.@-])(?:https?://)?(?:www\.)?(?P<host>gist\.github\.com|github\.com)/"
@@ -296,6 +305,8 @@ def find_profile_candidates(
             return "reserved github.com path"
         if not is_valid_username(token):
             return "not a valid GitHub username (letters, digits and single hyphens only)"
+        if _NUMERIC_NAME.fullmatch(token):
+            return "only digits (a year or number, not a username)"
         if _placeholder(token):
             return "template placeholder"
         if low in blocked:

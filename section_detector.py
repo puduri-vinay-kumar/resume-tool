@@ -65,6 +65,9 @@ SECTION_ALIASES: dict[str, tuple[str, ...]] = {
         "computer skills", "programming skills", "professional skills",
         "technical skills and tools", "technical skill set", "core technical skills",
         "technical skills summary", "key competencies",
+        "skills summary", "skill summary", "skill", "technical skill","tech skills", "skills and abilities",
+        "technical stack", "tech stack", "technologies", "technologies and tools",
+        "tools and technologies", "tools", "technical tools",
     ),
     "projects": (
         "projects", "project", "academic projects", "academic project",
@@ -75,6 +78,9 @@ SECTION_ALIASES: dict[str, tuple[str, ...]] = {
         "relevant projects", "software projects", "mini projects",
         "key engineering projects", "engineering projects", "featured projects",
         "technical project", "major project", "projects portfolio",
+        "professional projects", "open source projects", "projects and open source",
+        "freelance projects", "recent projects", "flagship projects", "key project",
+        "projects and open source contributions",
     ),
     "experience": (
         "experience", "professional experience", "work experience",
@@ -158,6 +164,18 @@ _COLON_SPLIT = re.compile(
 _GAP_SPLIT = re.compile(r"^(?P<head>[A-Za-z][A-Za-z &/]{1,40}?)\s{3,}(?P<rest>\S.*)$")
 # Singular labels with inline content name one item ("Project: X"), not a section.
 _SINGULAR_INLINE = frozenset({"project"})
+# Labels that are headings only on a line of their own: "Tech Stack: React, Node" inside a project
+# is project content, and must not start (or cut) a section.
+_STANDALONE_ONLY = frozenset({
+    "skill", "tools", "technologies", "tech stack", "technical stack", "technical tools",
+    "technologies and tools", "tools and technologies",
+})
+# "TechStack:" (no space) normalises to "techstack", so compare without spaces.
+_STANDALONE_ONLY_DESPACED = frozenset(label.replace(" ", "") for label in _STANDALONE_ONLY)
+# PDF two-column layouts put the left column's last line and the right column's heading on one line:
+# "• JavaScript (Simplilearn)        PROJECTS".
+_ICON_HEADING = re.compile(r"^\s*[-]\s*(?P<head>[A-Z][A-Z &/]{2,40}[A-Z])\s*$")
+_TRAILING_HEAD =re.compile(r"^(?P<left>\S.*?\S)\s{4,}(?P<head>[A-Z][A-Z &/]{2,40}[A-Z])\s*$")
 
 
 def _ends_mid_sentence(line: str) -> bool:
@@ -377,6 +395,17 @@ class SectionDetector:
         for piece in text.splitlines(keepends=True):
             body = piece.splitlines()[0] if piece else ""
             match = self._match_line(body)
+            if match is None and self.allow_inline_content:
+                trailing = self._match_trailing(body)
+                if trailing is not None:
+                    key, target, label, h_start, h_end = trailing
+                    # the previous section keeps the left column's text; this one starts on the next line
+                    hits.append(_Hit(key, target, label, offset + h_start, offset + len(piece),
+                                     offset + h_start, offset + h_end, None))
+                    capitalised_style = True
+                    offset += len(piece)
+                    prev = body
+                    continue
             if match is None and body.strip() and not _BULLET.match(body):
                 gap = self._match_gap(body)
                 if gap is not None:
@@ -422,7 +451,15 @@ class SectionDetector:
     ) -> tuple[str, bool, str, int, int, int | None] | None:
         """Return (key, target, label, head_start, head_end, inline_start)
         relative to the line, or None if the line is not a heading."""
-        if not body.strip() or _BULLET.match(body):
+        if not body.strip():
+            return None
+        if _BULLET.match(body):
+            # Icon fonts put a private-use glyph in front of a heading ("<icon> PROJECTS"); a real bullet is
+            # never followed by a lone ALL-CAPS known heading.
+            icon = _ICON_HEADING.match(body)
+            entry = self._resolve(normalize_heading(icon.group("head"))) if icon else None
+            if icon and entry is not None and entry[1]:
+                return entry[0], entry[1], normalize_heading(icon.group("head")), icon.start("head"), icon.end("head"), None
             return None
 
         m = _COLON_SPLIT.match(body)
@@ -440,6 +477,10 @@ class SectionDetector:
             # "Project: Payments revamp" inside a job entry names ONE project.
             if rest and label in _SINGULAR_INLINE:
                 return None
+            # "Tech Stack:" / "Tools:" with a colon is a field inside a project or job, with the value on
+            # the same line or wrapped onto the next one; a heading has no colon.
+            if label.replace(" ", "") in _STANDALONE_ONLY_DESPACED:
+                return None
             return (
                 entry[0], entry[1], label,
                 m.end("lead"), m.start("gap"),          # heading incl. colon
@@ -452,13 +493,57 @@ class SectionDetector:
         label = normalize_heading(core)
         entry = self._resolve(label)
         if entry is None and core.isupper():
-            entry = self._resolve_loose_compound(label)
+            entry = self._resolve_loose_compound(label) or self._resolve_qualified_projects(label)
+        if entry is None:
+            entry = self._resolve_decorated_projects(core, label)
         if entry is None:
             return None
         return (
             entry[0], entry[1], label,
             len(body) - len(body.lstrip()), len(body.rstrip()), None,
         )
+
+    def _resolve_qualified_projects(self, label: str) -> tuple[str, bool] | None:
+        """ALL-CAPS standalone "<qualifiers> PROJECTS": "GEN AI PROJECTS", "AGENTIC AI PROJECTS",
+        "SOFTWARE ENGINEERING PROJECTS". The plural keeps single project titles out
+        ("SHOP APP PROJECT")."""
+        words = label.split()
+        if (2 <= len(words) <= 6 and words[-1] == "projects" and "and" not in words[:-1][-1:]
+                and self._resolve(" ".join(words[:-1])) is None):   # "SUMMARY PROJECTS" = two headings, not one
+            return self._lookup.get("projects")
+        return None
+
+    def _resolve_decorated_projects(self, core: str, label: str) -> tuple[str, bool] | None:
+        """Standalone Title-Case "<qualifier> Projects" ("Java Projects", "AI / ML Projects") and
+        "PROJECTS – WIPRO / GOOGLE" / "PROJECTS (FULL-STACK)": a projects heading with a short
+        qualifier or suffix. Every word must be capitalised, so prose ("built web projects") never matches."""
+        words = label.split()
+        if any(ch.isdigit() for ch in core):
+            return None
+        title_case = all(w[0].isupper() for w in core.split() if w[0].isalpha())
+        if (title_case and 2 <= len(words) <= 5 and words[-1] == "projects"
+                and self._resolve(" ".join(words[:-1])) is None):
+            return self._lookup.get("projects")
+        suffixed = re.match(r"^projects?\s*(?:[–—|:-]\s+|\()", core, re.IGNORECASE)
+        if suffixed and core[:8].isupper() and core.isupper() and len(words) <= 6:
+            return self._lookup.get("projects")
+        return None
+
+    def _match_trailing(self, body: str) -> tuple[str, bool, str, int, int] | None:
+        """Heading at the END of a two-column line: returns (key, target, label, head_start, head_end).
+        Only ALL-CAPS target headings qualify (a wide gap plus capitals is a strong cue)."""
+        m = _TRAILING_HEAD.match(body)
+        if not m:
+            return None
+        label = normalize_heading(m.group("head"))
+        entry = self._resolve(label)
+        if entry is None or not entry[1] or label in _SINGULAR_INLINE:
+            return None
+        # "EDUCATION        SKILLS": two headings side by side. Keep the left one (as before): which
+        # column's text follows cannot be told, and guessing the right one would drop the left section.
+        if self._resolve(normalize_heading(m.group("left"))) is not None:
+            return None
+        return entry[0], entry[1], label, m.start("head"), m.end("head")
 
     def _resolve_loose_compound(self, label: str) -> tuple[str, bool] | None:
         """ALL-CAPS standalone line whose first part is a known target heading and
@@ -483,7 +568,8 @@ class SectionDetector:
             return None
         label = normalize_heading(m.group("head"))
         entry = self._resolve(label)
-        if entry is None or not entry[1] or label in _SINGULAR_INLINE:
+        if (entry is None or not entry[1] or label in _SINGULAR_INLINE
+                or label.replace(" ", "") in _STANDALONE_ONLY_DESPACED):
             return None
         return entry[0], entry[1], label, 0, m.end("head"), m.start("rest")
 

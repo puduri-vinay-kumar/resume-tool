@@ -3,6 +3,7 @@
 import csv
 import io
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -32,6 +33,21 @@ class CsvExportTests(unittest.TestCase):
         frame = pd.DataFrame([{"phone": "08810931580"}])
         rows = list(csv.reader(io.StringIO(app.table_csv_bytes(frame, ["phone"]).decode("utf-8-sig"))))
         self.assertEqual(rows[1][0], "08810931580")
+
+    def test_technologies_outside_exported_sections_are_visible(self):
+        text = b"Built an inventory service with Python and Django."
+        with patch.object(app, "download", return_value=text):
+            result = app.process_resume(
+                "", "https://example.com/resume.txt", app.SectionDetector(), app.TechnologyMatcher(),
+            )
+        self.assertEqual(result.row["status"], "ok")
+        self.assertFalse(result.row["tech_skills"])
+        self.assertFalse(result.row["tech_projects"])
+        frame = app.to_dataframe([result])
+        exported = app.output_csv_bytes(frame).decode("utf-8-sig")
+        row = next(csv.DictReader(io.StringIO(exported)))
+        self.assertEqual(set(row["technologies"].split("; ")), {"Python", "Django"})
+        self.assertIn("technologies", app.output_columns(frame))
 
 
 if __name__ == "__main__":

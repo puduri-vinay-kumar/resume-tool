@@ -120,6 +120,41 @@ _LEADING_ARTICLES = frozenset({"a", "an", "the", "this", "it", "our", "my", "we"
 _IGNORED_UNRECOGNIZED = frozenset({"etc", "others", "other", "more", "and more", "tools", "framework",
                                    "frameworks", "libraries", "apis", "api", "technologies", "n/a", "none"})
 
+# Lines that look like titles but are not projects. Matched against the whole cleaned line (lower case).
+_SEP = r"(?:\s*(?:,|&|/|\band\b)\s*)"
+# A new resume section started inside the Projects text: nothing after it is a project.
+_END_TITLE = re.compile(
+    rf"""^(?:
+        interests?(?:{_SEP}hobbies)? | hobbies(?:{_SEP}interests?)? | extra[- ]?curricular(?: activities)?
+      | education(?:al)?(?:\s+(?:details|qualifications?|background))? | academic\s+(?:details|qualifications?|background)
+      | (?:relevant\s+)?course\s?work(?:{_SEP}skills)? | (?:relevant\s+)?courses
+      | (?:hard|soft|technical|core|key)\s+skills | (?:[a-z]\s+)?skills(?:{_SEP}(?:achievements?|interests?|tools|certifications?|technologies))*
+      | achievements?(?:{_SEP}(?:learning|awards?|certifications?))? | awards?(?:{_SEP}\w+)?
+      | certifications?(?:{_SEP}\w+)? | languages? | references? | declaration | personal\s+(?:details|information)
+      | profile\s+links | professional\s+training | (?:masters?|bachelors?)\s+of\s+.* | (?:b|m)\.?\s?tech\b.* | m\.?c\.?a\b.*
+    )$""",
+    re.IGNORECASE | re.VERBOSE,
+)
+_MONTH_WORD = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+# A stray label, grade or date: dropped, it is neither a project nor part of one.
+_DROP_TITLE = re.compile(
+    rf"""^(?:
+        c?gpa(?:\s*[:\-]?\s*[\d./]+)? | percentage(?:\s*[:\-]?\s*[\d./%]+)? | live\s+(?:demo|link|site) | demo | github(?:\s+link)?
+      | source\s+code | code | links? | view | leet(?:code)? | present | current | {_MONTH_WORD}(?:\s+(?:19|20)\d{{2}})? | (?:19|20)\d{{2}}
+    )$""",
+    re.IGNORECASE | re.VERBOSE,
+)
+# Role and technology labels that belong to the project above them.
+_BODY_TITLE = re.compile(
+    r"""^(?:
+        (?:[\w\-/ ]{0,25}\s)?(?:developer|engineer)\b(?:\s*[(•|].*)?
+      | (?:technologies|tools|skills)(?:\s*/\s*(?:technologies|tools))?(?:\s+used)? | tech(?:nical)?\s+stack | team\s+stack(?::.*)?
+      | title | project(?:\s+title)? | demonstrates | role | duration | key\s+features | description | responsibilities | web
+    )$""",
+    re.IGNORECASE | re.VERBOSE,
+)
+_LIST_SEPARATORS = re.compile(r"\s*(?:,|;|·|•|\|)\s*")
+
 # --------------------------------------------------------------------------- #
 # Regexes
 # --------------------------------------------------------------------------- #
@@ -522,6 +557,23 @@ class ProjectExtractor:
             return True
         return self._tech_coverage(text) >= 0.5
 
+    def _non_title(self, name: str) -> str | None:
+        """Why a title-like line is not a project: ``end`` (a new section starts), ``drop`` (stray label or date),
+        ``body`` (role / technology label or a bare technology list that belongs to the project above), else None."""
+        cleaned = re.sub(r"\s+", " ", re.sub(r"^[\W_]+|[\W_]+$", "", name or "")).strip().lower()
+        if not cleaned:
+            return None
+        if _END_TITLE.match(cleaned):
+            return "end"
+        if _DROP_TITLE.match(cleaned):
+            return "drop"
+        if _BODY_TITLE.match(cleaned):
+            return "body"
+        rest = re.sub(r"^[A-Za-z ]{2,20}:\s*", "", name.strip())       # "Team stack: Java, Spring Boot, React"
+        if len([part for part in _LIST_SEPARATORS.split(rest) if part]) >= 4 and self._tech_coverage(rest) >= 0.6:
+            return "body"
+        return None
+
     def _title_like(self, text: str) -> bool:
         text = text.strip()
         if not text or len(_words(text)) > self.max_title_words:
@@ -780,8 +832,11 @@ class ProjectExtractor:
         prev: _Line | None = None
         prev_in_body = False           # previous content line was added to a project body
         blank_before = True
+        section_ended = False          # a heading such as "Education" / "Interests" started a different section
 
         for i, ln in enumerate(lines):
+            if section_ended:
+                break
             if ln.kind == "blank":
                 blank_before = True
                 continue
@@ -792,6 +847,20 @@ class ProjectExtractor:
                 cur is None or cur.title is None or ln.indent <= cur.title.indent
             )
             is_cand = ln.kind == "cand" or bullet_title
+
+            if is_cand:
+                junk = self._non_title(ln.split.name if ln.split else ln.text)
+                if junk == "end":
+                    section_ended = True
+                    warnings.append("section_ended_early")
+                    continue
+                if junk == "drop":
+                    blank_before = True
+                    continue
+                if junk == "body":
+                    (cur.lines if cur else pre).append(ln)
+                    prev, prev_in_body, blank_before = ln, True, False
+                    continue
 
             if not is_cand:
                 (cur.lines if cur else pre).append(ln)

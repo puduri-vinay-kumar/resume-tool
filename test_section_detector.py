@@ -355,6 +355,90 @@ CASES: list[dict] = [
         "input": "PROFILE SUMMARY\nDev\nPROJECTS\nApp\nCODING PROFILES\nLeetCode 300",
         "expected": {"summary": "Dev", "projects": "App"},
     },
+    {
+        "id": "skills_summary_and_tech_stack_headings",
+        "desc": "Common skills heading variants found in real resumes",
+        "input": "SKILLS SUMMARY\nPython\nTECH STACK\nReact\nTECHNICAL SKILL\nSQL",
+        "expected": {"skills": "Python\n\nReact\n\nSQL"},
+    },
+    {
+        "id": "tech_stack_label_inside_project_is_content",
+        "desc": "'Tech Stack: ...' inside a project must not cut the projects section",
+        "input": "PROJECTS\nShop\nTech Stack: React, Node\nMore text\nEDUCATION\nBTech",
+        "expected": {"projects": "Shop\nTech Stack: React, Node\nMore text", "education": "BTech"},
+    },
+    {
+        "id": "qualified_caps_projects_heading",
+        "desc": "ALL-CAPS '<qualifier> PROJECTS' headings",
+        "input": "SKILLS\nJava\nAGENTIC AI PROJECTS\nBot\nFREELANCE PROJECTS\nSite",
+        "expected": {"skills": "Java", "projects": "Bot\n\nSite"},
+    },
+    {
+        "id": "single_project_title_in_caps_is_content",
+        "desc": "An ALL-CAPS single project title ending in PROJECT is not a heading",
+        "input": "SKILLS\nJava\nSHOP APP PROJECT\nx",
+        "expected": {"skills": "Java\nSHOP APP PROJECT\nx"},
+    },
+    {
+        "id": "trailing_heading_in_two_column_line",
+        "desc": "Left column text followed by the right column's heading on one line",
+        "input": "EDUCATION\nBTech\n- Backend        PROJECTS\nShop App\nbuilt it",
+        "expected": {"education": "BTech\n- Backend", "projects": "Shop App\nbuilt it"},
+    },
+    {
+        "id": "icon_glyph_before_caps_heading",
+        "desc": "Icon-font glyph in front of an ALL-CAPS heading is decoration, not a bullet",
+        "input": "SKILLS\nJava\n PROJECTS\nShop App",
+        "expected": {"skills": "Java", "projects": "Shop App"},
+    },
+    {
+        "id": "private_use_bullet_before_text_is_still_a_bullet",
+        "desc": "A symbol-font bullet before ordinary text stays a bullet",
+        "input": "SKILLS\n PYTHON\n Java",
+        "expected": {"skills": " PYTHON\n Java"},
+    },
+    {
+        "id": "techstack_label_without_space_inside_project_is_content",
+        "desc": "'TechStack: ...' (no space) inside a project must not cut the projects section",
+        "input": "PROJECTS\nShopZone\nTechStack: React, Node\nMore text\nEDUCATION\nBTech",
+        "expected": {"projects": "ShopZone\nTechStack: React, Node\nMore text", "education": "BTech"},
+    },
+    {
+        "id": "techstack_label_alone_on_its_line_is_content",
+        "desc": "'TechStack:' alone on a line (value wrapped to the next line) is a project field, not a heading",
+        "input": "PROJECTS\nShopZone\n  TechStack:\nReact, Node\nMore text\nEDUCATION\nBTech",
+        "expected": {"projects": "ShopZone\n  TechStack:\nReact, Node\nMore text", "education": "BTech"},
+    },
+    {
+        "id": "bare_tech_stack_heading_still_works",
+        "desc": "A bare TECH STACK heading (no colon) is still a skills heading",
+        "input": "TECH STACK\nReact, Node\nPROJECTS\nShop",
+        "expected": {"skills": "React, Node", "projects": "Shop"},
+    },
+    {
+        "id": "title_case_projects_heading",
+        "desc": "Title-Case '<qualifier> Projects' headings",
+        "input": "SKILLS\nJava\nAI / ML Projects\nBot\nJava Projects\nSite",
+        "expected": {"skills": "Java", "projects": "Bot\n\nSite"},
+    },
+    {
+        "id": "prose_ending_in_projects_is_content",
+        "desc": "Lower-case prose that ends in 'projects' is not a heading",
+        "input": "SKILLS\nJava\nbuilt web projects\nPython",
+        "expected": {"skills": "Java\nbuilt web projects\nPython"},
+    },
+    {
+        "id": "projects_heading_with_suffix",
+        "desc": "ALL-CAPS 'PROJECTS - suffix' / 'PROJECTS (suffix)'",
+        "input": "SKILLS\nJava\nPROJECTS (FULL-STACK)\nShop\nPROJECTS - WIPRO / GOOGLE\nBot",
+        "expected": {"skills": "Java", "projects": "Shop\n\nBot"},
+    },
+    {
+        "id": "two_headings_side_by_side_keep_left",
+        "desc": "'EDUCATION    SKILLS' on one line: the left heading is kept, no invented heading",
+        "input": "SKILLS\nJava\nSUMMARY PROJECTS\nx\nEDUCATION        SKILLS\nBTech",
+        "expected": {"skills": "Java\nSUMMARY PROJECTS\nx\nEDUCATION        SKILLS\nBTech"},
+    },
 ]
 
 

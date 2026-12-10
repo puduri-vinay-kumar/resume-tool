@@ -27,6 +27,8 @@ from typing import Iterable, Sequence
 
 import pandas as pd
 
+from sheet_cells import MAX_CELL_CHARS, fit_cell
+
 __all__ = ["COLUMN_WIDTHS", "dataframe_to_xlsx"]
 
 COLUMN_WIDTHS: dict[str, int] = {
@@ -68,7 +70,10 @@ NUMERIC_COLUMNS = NUMERIC_COLUMNS | {"recent_repositories_count", "active_reposi
 URL_COLUMNS = frozenset({"resume_link", "github_profile"})
 TEXT_COLUMNS = frozenset({"phone"})
 
-MAX_CELL_CHARS = 32767        # Excel's limit per cell
+# JSON / evidence columns hold thousands of characters: wrapped, they would make every row a tall block, so they
+# stay on one line (the full text is still in the cell).
+NOWRAP_COLUMNS = frozenset({"github_candidates", "verified_project_repositories", "repository_activity_details",
+                            "sections_metadata", "technology_matches", "projects_json"})
 MAX_URL_CHARS = 2000          # Excel's limit is 2079
 MAX_URLS = 60000              # Excel allows 65,530 hyperlinks per sheet
 _SINGLE_URL = re.compile(r"https?://\S+")
@@ -113,6 +118,7 @@ def dataframe_to_xlsx(
         "valign": "vcenter", "text_wrap": True,
     })
     body_fmt = workbook.add_format({"text_wrap": True, "valign": "top"})
+    nowrap_fmt = workbook.add_format({"valign": "top"})
     text_fmt = workbook.add_format({"num_format": "@", "valign": "top"})          # phone: always text
     number_fmt = workbook.add_format({"valign": "top", "align": "center"})
     link_fmt = workbook.add_format({"font_color": "#0563C1", "underline": 1, "valign": "top", "text_wrap": True})
@@ -144,7 +150,9 @@ def dataframe_to_xlsx(
                 sheet.write_url(r, c, text, link_fmt, string=text)
                 urls_written += 1
             else:
-                sheet.write_string(r, c, text[:MAX_CELL_CHARS], text_fmt if name in TEXT_COLUMNS else body_fmt)
+                fmt = text_fmt if name in TEXT_COLUMNS else nowrap_fmt if (
+                    name in NOWRAP_COLUMNS or name.endswith("_details")) else body_fmt
+                sheet.write_string(r, c, fit_cell(text, MAX_CELL_CHARS), fmt)
 
     last_row = max(len(df), 1)
     if cols:

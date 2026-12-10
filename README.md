@@ -10,6 +10,13 @@ batches of up to 40 per GraphQL request, so a repository usually costs 2 request
 If GitHub refuses GraphQL (for example its separate quota is exhausted), the run
 falls back to one REST request per file. Clone mode runs 8 blobless clones at once.
 
+**Use Git clone when API quota is low** is enabled by default in API mode. When
+Git is installed, the scanner uses response headers to reserve 100 REST requests
+for profile and repository listings, plus headroom for concurrent requests. It
+switches repository file reads to Git as the reserve approaches. Both transports
+share the cache, and fallback clones use the same eight-clone limit. Clear the
+checkbox to use the API for every repository scan.
+
 Use **Parallel GitHub API requests** in the sidebar to set the per-batch limit.
 The default is 20, and the range is 1–32. This applies to repository listing in
 both modes and to downloading files in API mode.
@@ -23,8 +30,8 @@ GITHUB_TOKENS = ["replace-with-primary-token", "replace-with-backup-token"]
 
 A token entered in the sidebar takes priority, followed by `GITHUB_TOKENS`, a
 single `GITHUB_TOKEN` in Streamlit secrets, and the `GITHUB_TOKEN` environment
-variable. The app switches credentials when GitHub returns HTTP 401. When GitHub
-rate-limits requests, the app pauses GitHub analysis until the retry window ends.
+variable. The app switches credentials when GitHub returns HTTP 401. If GitHub
+rate-limits API requests, the app saves the completed scans and reports the retry time.
 Tokens from the same GitHub account share a quota. [Streamlit secrets documentation](https://docs.streamlit.io/develop/concepts/connections/secrets-management) [GitHub rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
 
 Both modes use the same technology detectors and check the same cache before scanning.
@@ -89,8 +96,28 @@ case, punctuation, plural "s", words such as App/Page/Website and a trailing
 description ("Nxt Trendz – E-commerce App | React" matches "Nxt Trendz"), but a
 listed name inside a longer title ("AI Chatbot with RAG") does not match.
 
-The cache (`tech-cache.json`) is saved even when a run is interrupted, and saving
-drops entries from older detection versions and superseded pushes.
+The repository cache is a local SQLite database (`tech-cache.db`; an old
+`tech-cache.json` is imported once). It is saved even when a run is interrupted,
+and saving drops entries from older detection versions and superseded pushes.
+`TECH_CACHE_PATH` moves the file.
+
+**Gemini fallback (optional).** Set `GEMINI_API_KEY` (environment or Streamlit
+secrets; use a paid-tier key) and tick the sidebar box, or pass `--gemini` to
+`run_batch_cli.py`. The rules always run first. Gemini is called only for
+(1) PDFs that cannot be read even with OCR (it transcribes the PDF, then the
+normal rules run on that text) and (2) resumes where the rules found 0 projects
+(it names the projects written in the text; each name must appear in the resume,
+technologies still come from the dictionary). These rows are flagged for review
+and listed in the `gemini_assist` column. `GEMINI_MODEL` (default
+`gemini-3.5-flash-lite`) and `GEMINI_MAX_CALLS` (spend cap, default 500) tune it.
+
+**Shared cache (Postgres / Neon).** Set `TECH_CACHE_URL` (environment variable,
+`.env`, or Streamlit secrets) to a Postgres connection string and everyone using
+it shares one cache: each run first looks up its repositories in the database
+(one query), analyses only the missing ones, and adds them on save. The shared
+table (`tech_cache`) is add-only, so nobody's rows are pruned. If the database
+is unreachable the run falls back to the local file and does not fail. The
+connection string contains a password: keep it in secrets, never in the code.
 
 The sidebar's maximum *listed* repositories is an earlier API paging cap. Raise
 it if relevant repositories may be outside the newest listed pages. A deferred

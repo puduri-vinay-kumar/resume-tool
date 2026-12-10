@@ -46,6 +46,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Iterable
 
+import requests
+
 import analyzer
 from analyzer import (
     DEFAULT_PARALLEL_GITHUB_REQUESTS, MAX_PARALLEL_GITHUB_REQUESTS,
@@ -78,6 +80,7 @@ __all__ = [
     "git_available",
     "profile_url",
     "rate_limit_status",
+    "total_rate_limit",
     "summarize",
 ]
 
@@ -207,6 +210,38 @@ def rate_limit_status(token: GitHubAuthorization = None, timeout: float = 10) ->
     except Exception as exc:  # noqa: BLE001 - the quota check is advisory
         logger.debug("could not read the GitHub rate limit: %s", type(exc).__name__)
         return None
+
+
+def total_rate_limit(token: GitHubAuthorization = None, timeout: float = 10) -> RateLimit | None:
+    """The quota of ALL usable tokens together (``rate_limit_status`` only sees the token currently in use).
+
+    The credentials move to the next token when one is rate-limited, so a batch can spend every token's quota: sizing
+    it from the first token alone skipped profiles although the other tokens were untouched. With zero or one token
+    this is ``rate_limit_status``. A token that cannot be read is left out; ``None`` when none can be read.
+    """
+    credentials = GitHubCredentials.from_token(token)
+    tokens = credentials.usable_tokens()
+    if len(tokens) < 2:
+        return rate_limit_status(credentials, timeout)
+    analyzer.configure_logging()
+    limit = remaining = 0
+    resets: list[int] = []
+    for value in tokens:
+        try:
+            r = requests.get("https://api.github.com/rate_limit", timeout=timeout, headers={
+                "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+                "Authorization": f"Bearer {value}"})
+            if r.status_code != 200:
+                continue
+            core = r.json()["resources"]["core"]
+            limit += int(core["limit"])
+            remaining += int(core["remaining"])
+            resets.append(int(core["reset"]))
+        except Exception as exc:  # noqa: BLE001 - the quota check is advisory
+            logger.debug("could not read a token's GitHub rate limit: %s", type(exc).__name__)
+    if not resets:
+        return None
+    return RateLimit(limit, remaining, min(resets), True)
 
 
 def _limit_note(rate: RateLimit | None) -> str:
@@ -436,7 +471,7 @@ def _analyze_round(
             info.notes.append(f"{len(info.deferred_names)} repositories not yet analyzed; technology coverage is partial")
         if person["failed_repos"]:
             info.notes.append(f"{person['failed_repos']} repos could not be read")
-            if scan_method == "api":
+            if scan_method != "clone":
                 info.notes.extend(dict.fromkeys(repo["error"] for repo in info.repositories if repo.get("error")))
         for user in person["profiles"]:
             if user.lower() in truncated:
@@ -453,7 +488,13 @@ def _analyze_round(
 
 def _unusable(info: GitHubInfo) -> bool:
     """The account does not exist or is an organisation: another candidate may be the person."""
-    return any("not found" in note.lower() or "organisation" in note.lower() for note in info.notes)
+    return info.status == "failed" and any(
+        "not found" in note.lower() or "organisation" in note.lower() for note in info.notes)
+
+
+def _empty_account(info: GitHubInfo) -> bool:
+    """The account exists but lists no repositories: a wrongly read name (a city, a year) or a dormant account."""
+    return info.status == "done" and info.repos_count == 0
 
 
 def analyze_profiles(
@@ -489,6 +530,7 @@ def analyze_profiles(
     ``on_progress``, ``max_profiles`` and ``rate`` are as in ``_analyze_round``: the budget counts distinct accounts,
     so with the default it counts one per resume.
     ``scan_method="api"`` uses the token for repository contents as well as listing.
+    ``scan_method="hybrid"`` reserves REST quota for listings and can finish repository reads with Git.
     """
     full = [list(dict.fromkeys(pl)) for pl in profile_lists]
     chosen = full if all_profiles else [pl[:1] for pl in full]
@@ -500,16 +542,24 @@ def analyze_profiles(
 
     if fallback and not all_profiles:
         for _ in range(MAX_FALLBACKS):
-            retry = [i for i, info in enumerate(infos) if info.status == "failed" and _unusable(info) and remaining[i]]
+            retry = [i for i, info in enumerate(infos) if (_unusable(info) or _empty_account(info)) and remaining[i]]
             if not retry:
                 break
             redo = _analyze_round([[remaining[i][0]] for i in retry], token, skip_forks, on_progress, None, rate,
                                   max_repos, required_groups, initial_repo_budget, exhaustive, needs_more_evidence,
                                   scan_method=scan_method)
             for i, new in zip(retry, redo):
-                reason = "is an organisation, not a person" if any("organisation" in n.lower() for n in infos[i].notes) else "was not found on GitHub"
-                new.notes.insert(0, f"{infos[i].profiles[0]} {reason}; analysed {new.profiles[0]} instead")
+                empty = _empty_account(infos[i])
                 remaining[i] = remaining[i][1:]
+                if empty and not (new.status == "done" and new.repos_count):
+                    continue            # the next candidate is no better: keep the first account
+                if empty:
+                    reason = "has no public repositories"
+                elif any("organisation" in n.lower() for n in infos[i].notes):
+                    reason = "is an organisation, not a person"
+                else:
+                    reason = "was not found on GitHub"
+                new.notes.insert(0, f"{infos[i].profiles[0]} {reason}; analysed {new.profiles[0]} instead")
                 infos[i] = new
 
     for info, rest in zip(infos, remaining):
@@ -528,7 +578,7 @@ def summarize(infos: Iterable[GitHubInfo]) -> dict[str, int]:
     for info in infos:
         if info.status in ("done", "no_github_profile", "skipped_rate_limit"):
             counts[info.status] += 1
-            if info.status == "done" and info.analysis_metrics.get("scan_method") == "api" and any(
+            if info.status == "done" and info.analysis_metrics.get("scan_method") in {"api", "hybrid"} and any(
                 "rate limit" in repo.get("error", "").lower() for repo in info.repositories
             ):
                 counts["repository_rate_limited"] += 1

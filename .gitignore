@@ -8,6 +8,8 @@
 # GitHub analysis cache written by app/analyzer.py
 tech-cache.json
 tech-cache.json.tmp
+tech-cache.db
+tech-cache.db-journal
 logs/
 # Exports contain phone numbers: keep every CSV out of the repo
 *.csv
@@ -35,3 +37,7 @@ env/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Spreadsheet / JSON exports contain phone numbers
+*.xlsx
+output_full.json

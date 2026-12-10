@@ -3,11 +3,11 @@
     streamlit run app.py
 
 Input : phone number + resume link (pasted list or CSV upload)
-Output: output.csv - one row per resume with exactly these columns:
+Output: output.csv - one row per resume with these core columns:
         phone, resume_link, num_projects, project_names, tech_skills,
         tech_projects, tech_experience, tech_internships, tech_certifications,
         tech_achievements, github_profile, repos_count, github_tech_stack,
-        project_categories.
+        project_categories, technologies.
         (tech_<section> = unique technologies found in that section; the four
         github_* / project_* columns come from the resume's GitHub profile and
         its repositories - see github_enricher.py; the optional sidebar box
@@ -21,20 +21,24 @@ the detected Projects section only and matches technologies per project.
 
 All the logic lives in plain functions above ``main()`` so it can be tested
 (and reused) without Streamlit. Supported files: PDF, DOCX, TXT.
-Not supported: scanned/image PDFs (no OCR), legacy .doc, HTML pages.
+Scanned/image PDFs are read with OCR when RapidOCR is installed (pdf_ocr.py). Not supported: legacy .doc, HTML pages.
 """
 
 from __future__ import annotations
 
 import csv
 import io
+import hashlib
 import json
 import os
+import queue
 import re
 import sys
 import time
 import zipfile
 import threading
+import contextlib
+import random
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
@@ -55,7 +59,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "app"))
 # are missing and where they belong instead.
 REQUIRED_MODULES = (
     "section_detector", "technology_matcher", "project_extractor", "github_profile", "github_enricher", "analyzer",
-    "resume", "xlsx_export", "pdf_parse", "candidate_ranker", "experience_extractor", "project_repo_matcher",
+    "resume", "xlsx_export", "sheet_cells", "pdf_parse", "pdf_ocr", "candidate_ranker", "experience_extractor",
+    "project_repo_matcher", "gemini_fallback",
 )
 _here = Path(__file__).resolve().parent
 _missing = [f"{name}.py" for name in REQUIRED_MODULES
@@ -66,8 +71,11 @@ if _missing:
         + f". Put them in the folder '{_here / 'app'}' (next to the other modules) and run again. "
           "The latest resume_extractor.zip contains all of them."
     )
+import gemini_fallback  # noqa: E402
 import github_enricher  # noqa: E402
+import pdf_ocr  # noqa: E402
 import pdf_parse  # noqa: E402
+import sheet_cells  # noqa: E402
 import xlsx_export  # noqa: E402
 import section_detector  # noqa: E402
 import project_extractor  # noqa: E402
@@ -84,9 +92,27 @@ from technology_matcher import (  # noqa: E402
 
 MAX_BYTES = 15 * 1024 * 1024          # refuse downloads larger than this
 MAX_PDF_PAGES = 20                    # resumes are short; cap pathological files
+# Scanned PDFs (no text layer) are read with OCR when rapidocr-onnxruntime is installed; RESUME_OCR=0 disables it.
+OCR_ENABLED = os.environ.get("RESUME_OCR", "1") != "0"
+OCR_MAX_PAGES = 4                     # OCR is slow; a resume is 1-2 pages
 # PDFs are parsed in separate processes (parsing is CPU work; threads cannot run it in parallel).
-PARSE_PROCESSES = max(1, min(8, (os.cpu_count() or 2) - 1))
+# Each worker holds its own PDF library (~100 MB+), so the default is small; raise it with
+# RESUME_PARSE_PROCESSES on a machine with plenty of free RAM.
+PARSE_PROCESSES = max(1, min(int(os.environ.get("RESUME_PARSE_PROCESSES", 2)), (os.cpu_count() or 2) - 1))
 REQUEST_TIMEOUT = (10, 30)            # (connect, read) seconds
+DOWNLOAD_ATTEMPTS = 4
+DEFAULT_DOWNLOAD_WORKERS = 4
+# Google drops connections from an IP that downloads too fast: cap concurrent Google requests, share one
+# cooldown between workers, and re-run transient failures once at low concurrency after the batch.
+GOOGLE_MAX_CONCURRENT = 3
+GOOGLE_COOLDOWN_BASE = 4.0            # seconds; doubles per consecutive throttle incident
+GOOGLE_COOLDOWN_MAX = 60.0
+RETRY_PASS_PAUSE = 45.0               # seconds to let the throttle clear before the second pass
+RETRY_PASS_WORKERS = 2
+_google_slots = threading.BoundedSemaphore(GOOGLE_MAX_CONCURRENT)
+_google_lock = threading.Lock()
+_google_cooldown_until = 0.0
+_google_cooldown_step = 0
 USER_AGENT = "Mozilla/5.0 (compatible; ResumeSectionTester/1.0)"
 
 SECTION_KEYS = [
@@ -103,7 +129,9 @@ BASE_COLUMNS = [
 TECH_SECTION_KEYS = SECTION_KEYS + ["preamble", "other"]
 TECH_COLUMNS = [f"tech_{k}" for k in TECH_SECTION_KEYS]
 # internal_projects: resume projects assigned by the training company, removed from every project/technology column
-PROJECT_COLUMNS = ["projects_summary", "unrecognized_technologies", "inferred_technologies", "internal_projects"]
+# gemini_assist: "text" and/or "projects" when the optional Gemini fallback helped with this resume (empty otherwise)
+PROJECT_COLUMNS = ["projects_summary", "unrecognized_technologies", "inferred_technologies", "internal_projects",
+                   "gemini_assist"]
 EVIDENCE_COLUMNS = [
     "github_evidence_details", "verified_project_repositories", "project_repo_match_confidence",
     "experience_evidence_details", "internship_evidence_details", "recent_repositories_count",
@@ -114,7 +142,9 @@ EVIDENCE_COLUMNS = [
 # github_profile, repos_count, github_tech_stack, project_categories, github_status, github_notes
 GITHUB_COLUMNS = github_enricher.GITHUB_COLUMNS
 # how sure we are that github_profile is the candidate's own account, and every candidate with its evidence
-PROFILE_SEARCH_COLUMNS = ["github_confidence", "github_candidates"]
+PROFILE_SEARCH_COLUMNS = ["github_group", "github_confidence", "github_candidates"]
+# github_group: resumes are split while they are read; only "with_github_link" resumes go to the GitHub analysis
+GITHUB_WITH_LINK, GITHUB_WITHOUT_LINK = "with_github_link", "without_github_link"
 TAIL_COLUMNS = [
     "preamble", "sections_metadata", "technology_matches", "projects_json",
     "download_s", "parse_s", "detect_ms", "tech_ms", "project_ms",
@@ -132,7 +162,7 @@ OUTPUT_COLUMNS = [
 # Optional extras (sidebar checkbox) that explain failures and uncertainty.
 DIAGNOSTIC_COLUMNS = [
     "status", "error_stage", "error", "projects_needs_review", "projects_summary", "internal_projects",
-    "unrecognized_technologies", "inferred_technologies", "github_confidence", "github_candidates", "github_status",
+    "unrecognized_technologies", "inferred_technologies", "gemini_assist", "github_group", "github_confidence", "github_candidates", "github_status",
     "github_notes", "warnings",
 ]
 
@@ -160,6 +190,21 @@ def _looks_like_phone(cell: str) -> bool:
     """Mostly digits and at least 7 of them ("98765 43210", "+91-98765-43210", even "0l8897228905")."""
     compact = cell.replace(" ", "")
     return bool(compact) and _digit_count(compact) >= 7 and _digit_count(compact) / len(compact) >= 0.6
+
+
+def phone_warning(phone: str) -> str:
+    """A warning code when ``phone`` cannot be an Indian mobile number, else "" (the phone itself is never altered).
+
+    Leading ``0`` / ``91`` / ``+91`` prefixes and spaces are fine; what is left must be 10 digits.
+    """
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    if not digits:
+        return "phone:missing"
+    return "" if len(digits) == 10 else f"phone:unexpected_length({len(digits)} digits)"
 
 
 def parse_pasted(text: str) -> list[tuple[str, str]]:
@@ -200,6 +245,8 @@ def guess_column(columns: Iterable[str], keywords: Iterable[str], exclude: str |
 
 _DRIVE_ID = re.compile(r"/file/d/([\w-]+)")
 _DOCS_ID = re.compile(r"docs\.google\.com/document/d/([\w-]+)")
+_TLS_REASON = re.compile(r"\[SSL: ([A-Z0-9_]+)\]")
+_RETRYABLE_TLS_REASONS = {"UNEXPECTED_EOF_WHILE_READING", "EOF_OCCURRED_IN_VIOLATION_OF_PROTOCOL"}
 
 
 def normalize_url(url: str) -> str:
@@ -236,31 +283,105 @@ def normalize_url(url: str) -> str:
     return url
 
 
+def _download_error(error: requests.exceptions.RequestException, url: str) -> tuple[str, bool]:
+    """Report the transport failure and whether another GET could recover it."""
+    if isinstance(error, requests.exceptions.HTTPError):
+        status = error.response.status_code
+        return f"HTTP {status}", status in (429, 500, 502, 503, 504)
+    if isinstance(error, requests.exceptions.SSLError):
+        detail = str(error)
+        match = _TLS_REASON.search(detail)
+        reason = match.group(1) if match else ""
+        if not reason and "EOF occurred in violation of protocol" in detail:
+            reason = "EOF_OCCURRED_IN_VIOLATION_OF_PROTOCOL"
+        host = urlparse(error.request.url if error.request is not None else url).hostname
+        return f"TLS error from {host}: {reason or 'handshake failed'}", reason in _RETRYABLE_TLS_REASONS
+    if isinstance(error, requests.exceptions.Timeout):
+        return "Request timed out", True
+    retryable = isinstance(error, (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError))
+    return f"{type(error).__name__}: {str(error)[:150]}", retryable
+
+
 def download(url: str) -> bytes:
-    """Fetch ``url`` with timeouts and a hard size cap."""
+    """Fetch a resume, including native Google Docs shared through Drive."""
     try:
-        with requests.get(
-            url, stream=True, timeout=REQUEST_TIMEOUT,
-            headers={"User-Agent": USER_AGENT}, allow_redirects=True,
-        ) as resp:
-            resp.raise_for_status()
-            declared = resp.headers.get("Content-Length")
-            if declared and declared.isdigit() and int(declared) > MAX_BYTES:
-                raise ResumeError("download", f"File too large ({int(declared):,} bytes)")
-            buf = bytearray()
-            for chunk in resp.iter_content(65536):
-                buf += chunk
-                if len(buf) > MAX_BYTES:
-                    raise ResumeError("download", f"File exceeds {MAX_BYTES:,} bytes")
+        return _download_with_retries(url)
+    except ResumeError as drive_error:
+        parsed = urlparse(url)
+        if str(drive_error) != "HTTP 404" or parsed.hostname != "drive.google.com" or parsed.path != "/uc":
+            raise
+        file_id = parse_qs(parsed.query).get("id", [""])[0]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", file_id):
+            raise
+        # A Drive share link can point to a native Google Doc, which has no binary download.
+        try:
+            return _download_with_retries(f"https://docs.google.com/document/d/{file_id}/export?format=pdf")
+        except ResumeError as export_error:
+            if str(export_error) in {"HTTP 403", "HTTP 404"}:
+                raise drive_error from None
+            raise
+
+
+def _is_google_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host == "google.com" or host.endswith(".google.com")
+
+
+def _note_throttle() -> float:
+    """Record a dropped connection from Google; every worker backs off until the shared cooldown ends.
+
+    Google throttles an IP that opens many Drive downloads in a burst by cutting TLS connections
+    (UNEXPECTED_EOF_WHILE_READING). Retrying within a second only feeds the throttle, so repeated
+    failures escalate the shared cooldown (capped at GOOGLE_COOLDOWN_MAX).
+    """
+    global _google_cooldown_until, _google_cooldown_step
+    now = time.monotonic()
+    with _google_lock:
+        # failures arriving while a cooldown is already running are the same incident
+        if now >= _google_cooldown_until:
+            _google_cooldown_step = min(_google_cooldown_step + 1, 8)
+            delay = min(GOOGLE_COOLDOWN_BASE * 2 ** (_google_cooldown_step - 1), GOOGLE_COOLDOWN_MAX)
+            _google_cooldown_until = now + delay
+        return _google_cooldown_until - now
+
+
+def _note_google_success() -> None:
+    global _google_cooldown_step
+    with _google_lock:
+        _google_cooldown_step = 0
+
+
+def _download_with_retries(url: str) -> bytes:
+    """Fetch ``url`` with timeouts, bounded retries and a hard size cap."""
+    google = _is_google_host(url)
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with _google_slots if google else contextlib.nullcontext():
+                with requests.get(
+                    url, stream=True, timeout=REQUEST_TIMEOUT,
+                    headers={"User-Agent": USER_AGENT}, allow_redirects=True,
+                ) as resp:
+                    resp.raise_for_status()
+                    declared = resp.headers.get("Content-Length")
+                    if declared and declared.isdigit() and int(declared) > MAX_BYTES:
+                        raise ResumeError("download", f"File too large ({int(declared):,} bytes)")
+                    buf = bytearray()
+                    for chunk in resp.iter_content(65536):
+                        buf += chunk
+                        if len(buf) > MAX_BYTES:
+                            raise ResumeError("download", f"File exceeds {MAX_BYTES:,} bytes")
+            if google:
+                _note_google_success()
             return bytes(buf)
-    except ResumeError:
-        raise
-    except requests.exceptions.Timeout:
-        raise ResumeError("download", "Request timed out") from None
-    except requests.exceptions.HTTPError as e:
-        raise ResumeError("download", f"HTTP {e.response.status_code}") from None
-    except requests.exceptions.RequestException as e:
-        raise ResumeError("download", f"{type(e).__name__}: {str(e)[:150]}") from None
+        except requests.exceptions.RequestException as error:
+            message, retryable = _download_error(error, url)
+            if not retryable or attempt == DOWNLOAD_ATTEMPTS:
+                attempts = f" (after {attempt} attempts)" if attempt > 1 else ""
+                raise ResumeError("download", message + attempts) from None
+            delay = 0.5 * 2 ** (attempt - 1)
+            if google:
+                delay = max(delay, _note_throttle()) + random.uniform(0, 1)  # jitter de-synchronises workers
+            time.sleep(delay)
 
 
 # --------------------------------------------------------------------------- #
@@ -328,6 +449,32 @@ def _fast_pdf(data: bytes) -> tuple[str, list[str]] | None:
         return pdf_parse.pdf_text_and_links(data, MAX_PDF_PAGES)
     except ValueError as e:
         raise ResumeError("parse", f"PDF could not be read: {e}") from None
+
+
+def _ocr_pdf(data: bytes) -> str:
+    """OCR a scanned PDF (in a worker process when possible). Raises ResumeError if it cannot yield text."""
+    global _parse_pool_broken
+    if not OCR_ENABLED or not pdf_ocr.available():
+        raise ResumeError(
+            "empty_text",
+            "No extractable text (scanned/image-only file; install rapidocr-onnxruntime to enable OCR)",
+        )
+    try:
+        pool = _get_parse_pool()
+        if pool is not None:
+            try:
+                text = pool.submit(pdf_ocr.ocr_pdf_text, data, OCR_MAX_PAGES).result()
+            except (BrokenProcessPool, OSError, RuntimeError):
+                _parse_pool_broken = True
+                text = pdf_ocr.ocr_pdf_text(data, OCR_MAX_PAGES)
+        else:
+            text = pdf_ocr.ocr_pdf_text(data, OCR_MAX_PAGES)
+    except ValueError as e:
+        raise ResumeError("ocr", f"OCR failed: {e}") from None
+    text = text.replace("\x00", "")
+    if not text.strip():
+        raise ResumeError("empty_text", "No extractable text (scanned file; OCR found no text)")
+    return text
 
 
 def _pdf_text(data: bytes) -> str:
@@ -406,7 +553,7 @@ def extract_text(data: bytes, kind: str) -> str:
     if not text.strip():
         raise ResumeError(
             "empty_text",
-            "No extractable text (scanned/image-only file? OCR is not supported)",
+            "No extractable text (scanned/image-only file; install rapidocr-onnxruntime to enable OCR)",
         )
     return text
 
@@ -546,6 +693,91 @@ def summarize_projects(pr: ProjectExtractionResult) -> str:
     return " || ".join(parts)
 
 
+def fill_project_columns(row: dict, project_result: ProjectExtractionResult) -> None:
+    """num_projects, project_names, projects_needs_review, projects_summary, unrecognized_technologies, projects_json."""
+    row["num_projects"] = len(project_result.projects)
+    row["project_names"] = "; ".join(p.name or "(untitled)" for p in project_result.projects)
+    row["projects_needs_review"] = project_result.needs_review
+    row["projects_summary"] = summarize_projects(project_result)
+    row["unrecognized_technologies"] = "; ".join(
+        dict.fromkeys(u for p in project_result.projects for u in p.unrecognized_technologies)
+    )
+    row["projects_json"] = json.dumps(project_result, ensure_ascii=False)
+    extra = [f"projects:{w}" for w in project_result.warnings]
+    row["warnings"] = "; ".join(filter(None, [row["warnings"], *extra]))
+
+
+def _mark_gemini(row: dict, what: str) -> None:
+    used = [u for u in str(row.get("gemini_assist", "")).split("+") if u]
+    if what not in used:
+        used.append(what)
+    row["gemini_assist"] = "+".join(used)
+
+
+def _gemini_pdf_text(gemini, data: bytes, warnings: list[str], row: dict) -> str:
+    """Text of an unreadable PDF from Gemini, or "" (no client, or the call failed: never an extra error)."""
+    if gemini is None:
+        return ""
+    try:
+        text = gemini_fallback.read_pdf_text(gemini, data)
+    except gemini_fallback.GeminiError as exc:
+        warnings.append(f"gemini:pdf_read_failed ({exc})")
+        row["warnings"] = "; ".join(filter(None, [row["warnings"], warnings[-1]]))   # kept when the resume then fails
+        return ""
+    if not text.strip():
+        return ""
+    warnings.append("gemini:text_from_unreadable_pdf")
+    _mark_gemini(row, "text")
+    return text
+
+
+def _gemini_projects(gemini, text: str, row: dict, previous: ProjectExtractionResult | None,
+                     matcher: TechnologyMatcher) -> ProjectExtractionResult | None:
+    """Projects for a resume where the rules found none. Returns the new result, or ``previous`` unchanged.
+
+    Gemini only names and describes projects (each must appear in ``text``); technologies come from the local
+    dictionary matcher. Everything is flagged for review and tagged ``gemini``.
+    """
+    try:
+        found = gemini_fallback.recover_projects(gemini, text)
+    except gemini_fallback.GeminiError as exc:
+        row["warnings"] = "; ".join(filter(None, [row["warnings"], f"gemini:projects_failed ({exc})"]))
+        return previous
+    projects, removed = [], []
+    lowered = text.lower()
+    for item in found:
+        if internal_projects.find_internal(item["name"]):
+            removed.append(item["name"])
+            continue
+        listed = item["technologies"]
+        blob = "\n".join([item["name"], item["description"], ", ".join(listed)])
+        names = _unique(m.name for m in matcher.find_all(blob))
+        unknown = [t for t in listed if not matcher.find_all(t)]
+        at = lowered.find(item["name"].lower())
+        projects.append(project_extractor.Project(
+            name=item["name"], description=item["description"], technologies=names, technology_details=[],
+            unrecognized_technologies=unknown, dates=item["dates"], links=[], title_style="gemini",
+            boundary_reasons=["gemini"], needs_review=True, review_reasons=["gemini_recovered"],
+            notes=["offsets_refer_to_full_text"], start=at, end=at + len(item["name"]) if at >= 0 else -1,
+            name_start=at, name_end=at + len(item["name"]) if at >= 0 else -1,
+        ))
+    if removed:
+        row["internal_projects"] = "; ".join(filter(None, [row.get("internal_projects", ""), *removed]))
+    if not projects:
+        return previous
+    result = ProjectExtractionResult(projects, ["gemini_recovered_projects"], "")
+    if previous is None and row["error_stage"] == "projects":   # the extractor had failed; Gemini recovered it
+        row["warnings"] = "; ".join(filter(None, [row["warnings"], f"projects:extractor_failed ({row['error']})"]))
+        row["status"], row["error_stage"], row["error"] = "ok", "", ""
+    fill_project_columns(row, result)
+    # No Projects section was detected, so the section-based tech_projects column is empty or incomplete:
+    # add the recovered projects' (dictionary-matched) technologies so filters and ranking see them.
+    row["tech_projects"] = "; ".join(_unique(
+        [*filter(None, str(row.get("tech_projects", "")).split("; ")), *(t for p in projects for t in p.technologies)]))
+    _mark_gemini(row, "projects")
+    return result
+
+
 def process_resume(
     phone: str,
     link: str,
@@ -553,6 +785,7 @@ def process_resume(
     matcher: TechnologyMatcher | None = None,
     extractor: ProjectExtractor | None = None,
     blocked_accounts: tuple[str, ...] = (),
+    gemini: gemini_fallback.GeminiClient | None = None,
 ) -> Processed:
     """download -> parse -> detect sections -> match technologies -> extract projects for ONE resume.
 
@@ -566,6 +799,9 @@ def process_resume(
     profiles: list[str] = []
     profile_search: github_enricher.ProfileSearch | None = None
     early_warnings: list[str] = []
+    if warning := phone_warning(phone):
+        early_warnings.append(warning)
+        row["warnings"] = warning               # also kept when the resume itself cannot be read
     try:
         url = normalize_url(link)
 
@@ -576,16 +812,36 @@ def process_resume(
         t0 = time.perf_counter()
         kind = detect_kind(data)
         row["file_type"] = kind
-        fast = _fast_pdf(data) if kind == "pdf" else None
-        if fast is not None:
-            text = fast[0].replace("\x00", "")
-            if not text.strip():
-                raise ResumeError(
-                    "empty_text",
-                    "No extractable text (scanned/image-only file? OCR is not supported)",
-                )
-        else:
-            text = extract_text(data, kind)
+        fast, gemini_text = None, ""
+        if kind == "pdf":
+            try:
+                fast = _fast_pdf(data)
+            except ResumeError:
+                gemini_text = _gemini_pdf_text(gemini, data, early_warnings, row)   # rules first, Gemini last
+                if not gemini_text:
+                    raise
+        try:
+            if gemini_text:
+                text = gemini_text
+            elif fast is not None:
+                text = fast[0].replace("\x00", "")
+                if not text.strip():
+                    raise ResumeError("empty_text", "No extractable text")
+            else:
+                text = extract_text(data, kind)
+        except ResumeError as e:
+            if e.stage != "empty_text" or kind != "pdf":
+                raise
+            # Image-only PDF: read it with OCR (raises ResumeError "empty_text"/"ocr" if that fails too);
+            # when OCR cannot help either, Gemini (if configured) reads the PDF.
+            try:
+                text, fast = _ocr_pdf(data), None
+                early_warnings.append("ocr:text_from_scanned_pdf")
+            except ResumeError:
+                text = _gemini_pdf_text(gemini, data, early_warnings, row)
+                if not text:
+                    raise
+                fast = None
         row["parse_s"] = round(time.perf_counter() - t0, 3)
         row["text_chars"] = len(text)
 
@@ -605,6 +861,7 @@ def process_resume(
             profiles = []
             early_warnings.append("github:profile_detection_failed")
         row["github_profile"] = github_enricher.profile_url(profiles[0]) if profiles else ""
+        row["github_group"] = GITHUB_WITH_LINK if profiles else GITHUB_WITHOUT_LINK   # only the first group is analysed
 
         t0 = time.perf_counter()
         result = detector.detect(text)
@@ -652,20 +909,14 @@ def process_resume(
                         outside + matcher.infer(outside), key=lambda m: (m.start, m.match_type == "inferred")), result)
                     fill_technology_columns(row, matches, match_rows)
                 row["project_ms"] = round((time.perf_counter() - t0) * 1000, 3)
-                row["num_projects"] = len(project_result.projects)
-                row["project_names"] = "; ".join(p.name or "(untitled)" for p in project_result.projects)
-                row["projects_needs_review"] = project_result.needs_review
-                row["projects_summary"] = summarize_projects(project_result)
-                row["unrecognized_technologies"] = "; ".join(
-                    dict.fromkeys(u for p in project_result.projects for u in p.unrecognized_technologies)
-                )
-                row["projects_json"] = json.dumps(project_result, ensure_ascii=False)
-                extra = [f"projects:{w}" for w in project_result.warnings]
-                row["warnings"] = "; ".join(filter(None, [row["warnings"], *extra]))
+                fill_project_columns(row, project_result)
             except Exception as e:
                 row["status"], row["error_stage"] = "partial", "projects"
                 row["error"] = f"{type(e).__name__}: {str(e)[:150]}"
                 project_result = None
+            # Rules found no projects (or failed): Gemini, when configured, lists the projects written in the text.
+            if gemini is not None and text.strip() and (project_result is None or not project_result.projects):
+                project_result = _gemini_projects(gemini, text, row, project_result, matcher or extractor.matcher)
         if matcher is not None:
             for section_key, column in (("experience", "experience_evidence_details"),
                                         ("internships", "internship_evidence_details")):
@@ -691,24 +942,67 @@ def process_resume(
 def run_batch(
     entries: list[tuple[str, str]],
     detector: SectionDetector,
-    workers: int = 16,
+    workers: int = DEFAULT_DOWNLOAD_WORKERS,
     progress_cb: Callable[[int, int], None] | None = None,
     matcher: TechnologyMatcher | None = None,
     extractor: ProjectExtractor | None = None,
     blocked_accounts: tuple[str, ...] = (),
+    gemini: gemini_fallback.GeminiClient | None = None,
+    on_item: Callable[[Processed], None] | None = None,
 ) -> list[Processed]:
-    """Process resumes concurrently (downloads are I/O bound); order preserved."""
+    """Process resumes concurrently (downloads are I/O bound); order preserved.
+
+    ``on_item`` is called (from the calling thread) with each finished resume, e.g. ``GitHubPipeline.add``, so later
+    stages can start before the whole batch is read. A resume re-run by the slow second pass is reported again.
+    """
     results: list[Processed | None] = [None] * len(entries)
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futures = {
-            pool.submit(process_resume, phone, link, detector, matcher, extractor, blocked_accounts): i
-            for i, (phone, link) in enumerate(entries)
-        }
-        for done, fut in enumerate(as_completed(futures), 1):
-            results[futures[fut]] = fut.result()
-            if progress_cb:
-                progress_cb(done, len(entries))
+    extra = {"gemini": gemini} if gemini is not None else {}
+
+    def run_pass(indexes: list[int], pass_workers: int, report: bool) -> None:
+        with ThreadPoolExecutor(max_workers=max(1, pass_workers)) as pool:
+            futures = {
+                pool.submit(process_resume, *entries[i], detector, matcher, extractor, blocked_accounts, **extra): i
+                for i in indexes
+            }
+            for done, fut in enumerate(as_completed(futures), 1):
+                results[futures[fut]] = fut.result()
+                if on_item is not None:
+                    on_item(results[futures[fut]])
+                if report and progress_cb:
+                    progress_cb(done, len(entries))
+
+    run_pass(list(range(len(entries))), workers, report=True)
+
+    # Second, slower pass for connections Google cut under load; permanent failures (private, 404,
+    # scanned PDFs) are not retried.
+    transient = [i for i, p in enumerate(results) if p is not None and is_transient_download_failure(p.row)]
+    if transient:
+        time.sleep(RETRY_PASS_PAUSE)
+        run_pass(transient, min(workers, RETRY_PASS_WORKERS), report=False)
     return results  # type: ignore[return-value]
+
+
+def is_transient_download_failure(row: Mapping) -> bool:
+    """True for download errors that exhausted their retries on a network fault (worth another try later)."""
+    if row.get("error_stage") != "download":
+        return False
+    error = str(row.get("error", ""))
+    return error.endswith("attempts)") and not error.startswith("HTTP ")
+
+
+def split_by_github_link(items: Iterable[Processed]) -> tuple[list[Processed], list[Processed]]:
+    """``(with a GitHub link, without)``, order preserved. Resumes that could not be read are in neither group."""
+    readable = [p for p in items if p.row["status"] in ("ok", "partial")]
+    return [p for p in readable if p.profiles], [p for p in readable if not p.profiles]
+
+
+def github_group_message(items: Iterable[Processed]) -> str:
+    """One line for the UI/CLI: how the resumes split and which group the GitHub analysis will use."""
+    items = list(items)
+    with_link, without_link = split_by_github_link(items)
+    unread = len(items) - len(with_link) - len(without_link)
+    return (f"{len(with_link)} resume(s) with a GitHub link (GitHub analysis runs on these only), "
+            f"{len(without_link)} without" + (f", {unread} unreadable" if unread else ""))
 
 
 def run_github(
@@ -739,7 +1033,11 @@ def run_github(
     come from ``github_enricher.rate_limit_status``: profiles that do not fit in the remaining API
     quota are skipped with a clear note instead of failing halfway. Never raises.
     """
-    targets = [p for p in items if p.row["status"] in ("ok", "partial")]
+    readable = [p for p in items if p.row["status"] in ("ok", "partial")]
+    # Split by GitHub link: only resumes that mention an account are analysed; the others get their result
+    # ("no_github_profile") straight away without entering the GitHub pipeline.
+    with_link, without_link = split_by_github_link(readable)
+    targets = with_link
     needs_more_evidence = None
     if required_groups and not exhaustive:
         try:
@@ -776,13 +1074,15 @@ def run_github(
                     return True
             return False
 
-    infos = github_enricher.analyze_profiles(
+    infos = [] if not targets else github_enricher.analyze_profiles(
         [p.profiles for p in targets], token, skip_forks, progress_cb, max_profiles=max_profiles, rate=rate,
         all_profiles=all_profiles, max_repos=max_repos, required_groups=required_groups,
         initial_repo_budget=initial_repo_budget, exhaustive=exhaustive,
         needs_more_evidence=needs_more_evidence, scan_method=scan_method,
     )
-    for p, info in zip(targets, infos):
+    infos = [*infos, *(github_enricher.GitHubInfo(profiles=[], status="no_github_profile",
+                                                  notes=["No GitHub profile found in resume"]) for _ in without_link)]
+    for p, info in zip([*with_link, *without_link], infos):
         p.github = info
         p.row.update(info.columns())
         activity = github_enricher.activity_summary(info.repositories)
@@ -814,6 +1114,116 @@ def run_github(
                 p.row["evidence_review_flags"] = "; ".join(filter(None, [p.row["evidence_review_flags"],
                                               "Ambiguous project-repository match"]))
     return items
+
+
+class GitHubPipeline:
+    """Runs the GitHub analysis in ONE background thread while the remaining resumes are still being read.
+
+    ``add`` is called with every finished resume (see ``run_batch(on_item=...)``). Resumes with a GitHub link are
+    collected into batches of ``batch_size`` and analysed one batch at a time with ``run_github``, so repositories
+    shared between batches come from the cache and API quota is checked live before each batch. Resumes without a
+    link never enter the pipeline. Never raises: a failed batch marks its rows ``github_status = failed``.
+    Streamlit calls must stay on the main thread, so progress is exposed through ``status_text`` / ``repo_progress``
+    for the caller to display while it ``wait``s.
+    """
+
+    def __init__(self, credentials, run_kwargs: Mapping[str, object], batch_size: int = 15) -> None:
+        self.credentials = credentials
+        self.run_kwargs = dict(run_kwargs)
+        self.batch_size = max(1, batch_size)
+        self.submitted = 0                       # resumes with a link handed to the pipeline
+        self.completed = 0                       # ... whose GitHub analysis has finished
+        self.repo_progress: tuple[int, int] = (0, 0)   # (done, total) repositories of the current batch
+        self.warnings: list[str] = []
+        self.errors: list[str] = []
+        self.last_rate = None
+        self._buffer: list[Processed] = []
+        self._queue: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._work, name="github-pipeline", daemon=True)
+        self._thread.start()
+
+    def add(self, item: Processed) -> None:
+        if item.row["status"] not in ("ok", "partial") or not item.profiles:
+            return
+        self._buffer.append(item)
+        with self._lock:
+            self.submitted += 1
+        if len(self._buffer) >= self.batch_size:
+            self._flush()
+
+    def _flush(self) -> None:
+        if self._buffer:
+            self._queue.put(self._buffer)
+            self._buffer = []
+
+    def close(self) -> None:
+        """No more resumes are coming: hand over the last partial batch."""
+        self._flush()
+        self._queue.put(None)
+
+    def wait(self, on_tick: Callable[["GitHubPipeline"], None] | None = None, interval: float = 0.25) -> None:
+        while self._thread.is_alive():
+            if on_tick is not None:
+                on_tick(self)
+            self._thread.join(interval)
+        if on_tick is not None:
+            on_tick(self)
+
+    def status_text(self) -> str:
+        with self._lock:
+            done, total = self.repo_progress
+            text = f"GitHub: {self.completed} of {self.submitted} candidates analysed"
+        return text + (f" ({done} of {total} repositories in this batch)" if total else "")
+
+    def _progress(self, done: int, total: int) -> None:
+        with self._lock:
+            self.repo_progress = (done, total)
+
+    def _work(self) -> None:
+        while True:
+            batch = self._queue.get()
+            if batch is None:
+                return
+            try:
+                rate = github_enricher.total_rate_limit(self.credentials)
+                self.last_rate = rate
+                budget = rate.budget() if rate is not None else None
+                if budget is not None:
+                    all_profiles = bool(self.run_kwargs.get("all_profiles"))
+                    needed = len({u.lower() for p in batch for u in (p.profiles if all_profiles else p.profiles[:1])})
+                    if needed > budget:
+                        self.warnings.append(
+                            f"The GitHub API has {rate.remaining} of {rate.limit} requests left; a batch needed {needed} "
+                            f"distinct profiles, so only the first {budget} were listed. The quota resets at "
+                            f"{rate.reset_text()}.")
+                run_github(batch, self.credentials, progress_cb=self._progress, max_profiles=budget, rate=rate,
+                           **self.run_kwargs)
+            except Exception as exc:  # noqa: BLE001 - a GitHub failure must never lose the resumes
+                message = f"{type(exc).__name__}: {str(exc)[:120]}"
+                self.errors.append(message)
+                for p in batch:
+                    if p.github is None:
+                        p.row["github_status"] = "failed"
+                        p.row["github_notes"] = f"GitHub analysis failed: {message}"
+            finally:
+                with self._lock:
+                    self.completed += len(batch)
+                    self.repo_progress = (0, 0)
+
+
+def finish_without_link(items: list[Processed]) -> None:
+    """Give resumes that never entered the GitHub pipeline (no link) their ``no_github_profile`` result."""
+    run_github([p for p in items if not p.profiles and p.github is None])
+
+
+def mark_github_skipped(items: list[Processed], reason: str) -> None:
+    """Say why the GitHub step did not run: rows that have a profile get ``github_status`` "skipped" and the reason,
+    so a blank github_* column is never a mystery (rows without a profile are explained by the normal analysis)."""
+    for p in items:
+        if p.profiles and p.row["status"] in ("ok", "partial"):
+            p.row["github_status"] = "skipped"
+            p.row["github_notes"] = reason
 
 
 def profile_confidence_message(items: list[Processed]) -> tuple[str, str] | None:
@@ -925,8 +1335,11 @@ def to_csv_bytes(df: pd.DataFrame) -> bytes:
 
 
 def output_columns(df: pd.DataFrame, include_diagnostics: bool = False) -> list[str]:
-    """Columns of the user-facing output.csv: the ten requested ones, then optional extras."""
+    """Columns shown in the results table and exported to CSV and Excel."""
     cols = list(OUTPUT_COLUMNS)
+    if "technologies" in df.columns:
+        # The whole-resume list also includes matches outside the exported sections.
+        cols.append("technologies")
     if include_diagnostics:
         cols += DIAGNOSTIC_COLUMNS
     if "raw_text" in df.columns:          # only present when the sidebar option asked for it
@@ -949,7 +1362,7 @@ def excel_safe_phone(value: object) -> str:
 
 def table_csv_bytes(frame: pd.DataFrame, columns: list[str], excel_phone: bool = False) -> bytes:
     """UTF-8 (with BOM) CSV of ``frame[columns]``; ``excel_phone`` writes phones as ="..." (see ``excel_safe_phone``)."""
-    out = frame[columns].copy()
+    out = sheet_cells.fit_frame(frame, columns)     # no cell over the spreadsheet limit (see sheet_cells)
     if excel_phone and "phone" in out.columns:
         out["phone"] = out["phone"].map(excel_safe_phone)
     return to_csv_bytes(out)
@@ -1108,6 +1521,18 @@ def _github_tokens(secrets: Mapping[str, object], manual_token: str) -> dict[str
     return tokens
 
 
+def _apply_shared_cache_secret(secrets: Mapping[str, object]) -> None:
+    """Expose TECH_CACHE_URL (shared Postgres cache) from Streamlit secrets; an environment value wins."""
+    if os.getenv("TECH_CACHE_URL"):
+        return
+    try:
+        url = secrets.get("TECH_CACHE_URL")
+    except FileNotFoundError:
+        return
+    if isinstance(url, str) and url.strip():
+        os.environ["TECH_CACHE_URL"] = url.strip()
+
+
 def main() -> None:
     import streamlit as st
 
@@ -1116,21 +1541,23 @@ def main() -> None:
         load_dotenv()
     except ImportError:
         pass
+    _apply_shared_cache_secret(st.secrets)
 
     st.set_page_config(page_title="Resume Extractor Tester", layout="wide")
     st.title("Resume Shortlisting")
     st.caption(
         "Phone + resume link -> download -> extract text -> section_detector -> technology_matcher -> output.csv. "
-        "Supports PDF, DOCX and TXT (no OCR)."
+        "Supports PDF, DOCX and TXT (scanned PDFs are read with OCR when it is installed)."
     )
 
     with st.sidebar:
         st.header("Options")
-        workers = st.slider("Parallel downloads", 1, 50, 16)
+        workers = st.slider("Parallel downloads", 1, 50, DEFAULT_DOWNLOAD_WORKERS)
         include_diag = st.checkbox(
-            "Add diagnostic columns to the CSV", value=False,
+            "Add diagnostic columns to the CSV", value=True,
             help="status, error, review flags, per-project technologies (projects_summary), "
-                 "unrecognised technologies and warnings",
+                 "unrecognised technologies and warnings. On by default so the download has the same columns, in "
+                 "the same order, as run_batch_cli.py output.",
         )
         excel_phone = st.checkbox(
             "Excel-safe phone numbers", value=False,
@@ -1147,7 +1574,7 @@ def main() -> None:
             height=110,
             placeholder="Frontend: Redux, Svelte\nBackend: Hibernate\nGraphQL",
             help="One per line: 'Category: Name1, Name2' or just 'Name' (category Other). "
-                 "To keep them permanently, add them to app/dictionaries/technologies_master.json.",
+                 "To keep them permanently, add them to dictionaries/technologies_master.json.",
         )
         st.subheader("GitHub")
         run_gh = st.checkbox(
@@ -1160,6 +1587,11 @@ def main() -> None:
             help="Git clone requires Git installed. GitHub API uses a token to fetch only the file tree and "
                  "selected files. API scans use API quota for repository contents as well as listing.",
         )
+        if scan_method == "api" and st.checkbox(
+            "Use Git clone when API quota is low", value=True, disabled=not run_gh,
+            help="Reserve REST requests for profile listings. When Git is installed, read remaining repositories through Git.",
+        ):
+            scan_method = "hybrid"
         github_parallel_requests = st.slider(
             "Parallel GitHub API requests", min_value=1, max_value=github_enricher.MAX_PARALLEL_GITHUB_REQUESTS,
             value=github_enricher.DEFAULT_PARALLEL_GITHUB_REQUESTS, disabled=not run_gh,
@@ -1173,7 +1605,7 @@ def main() -> None:
         )
         tokens = _github_tokens(st.secrets, gh_token) if run_gh else {}
         if run_gh and not tokens:
-            if scan_method == "api":
+            if scan_method != "clone":
                 st.warning("Enter or configure a GitHub token to scan repositories through the API.")
             else:
                 st.warning("Without a token, GitHub allows 60 API requests per hour. A batch with more than "
@@ -1207,6 +1639,16 @@ def main() -> None:
                  "are listed in github_notes. On: the repositories of every account mentioned are merged, which mixes "
                  "in other people's and organisations' work.",
         )
+        gemini_client = gemini_fallback.from_environment(st.secrets)
+        use_gemini = st.checkbox(
+            "Gemini fallback for unreadable resumes and 0-project resumes", value=False,
+            disabled=gemini_client is None,
+            help="Rules always run first. Only when a PDF cannot be read, or the rules find no projects, the resume "
+                 "text is sent to Gemini (paid API key: not used for training). Results are flagged for review and "
+                 "listed in the gemini_assist column. Needs GEMINI_API_KEY in the environment or Streamlit secrets.",
+        )
+        if gemini_client is None:
+            st.caption("Set GEMINI_API_KEY (environment or Streamlit secrets) to enable the Gemini fallback.")
         st.caption(f"section_detector: `{section_detector.__file__}`")
         st.caption(f"technology_matcher: `{technology_matcher.__file__}`")
         st.caption(f"project_extractor: `{project_extractor.__file__}`")
@@ -1273,37 +1715,36 @@ def main() -> None:
             extractor = ProjectExtractor(shared) if run_projects else None
         bar = st.progress(0.0, text="Starting...")
         t0 = time.perf_counter()
-        items = run_batch(
-            entries, detector, workers,
-            progress_cb=lambda d, n: bar.progress(d / n, text=f"{d}/{n} processed"),
-            matcher=matcher,
-            extractor=extractor,
-            blocked_accounts=parse_blocked_accounts(blocked_text),
-        )
-        bar.empty()
-
         st.session_state["github_summary"] = None            # never show a previous run's outcome
+
+        # GitHub analysis now overlaps resume reading: resumes with a GitHub link are analysed in a background
+        # thread while the others are still downloading. Preconditions are checked first.
+        pipeline: GitHubPipeline | None = None
+        credentials = None
+        skip_reason = ""
+        token_key = ""
+        gtext = st.empty()
         if run_gh:
-            retry_at = st.session_state.get("github_retry_at", 0.0)
-            if scan_method == "api" and not tokens:
+            # A pause belongs to the tokens that hit the limit: a different or added token is not paused.
+            token_key = hashlib.sha256("\n".join(tokens).encode()).hexdigest()[:16]
+            retry_at, paused_tokens = st.session_state.get("github_retry_at", (0.0, ""))
+            if paused_tokens != token_key:
+                retry_at = 0.0
+            if scan_method != "clone" and not tokens:
                 st.error("GitHub analysis skipped. Enter or configure a token for API scanning.")
+                skip_reason = "GitHub analysis not run: API scanning needs a GitHub token"
             elif scan_method == "clone" and not github_enricher.git_available():
                 st.error("GitHub analysis skipped. Git clone requires the `git` command. GitHub profiles are still listed.")
+                skip_reason = "GitHub analysis not run: Git clone needs the `git` command"
             elif retry_at > time.time():
                 when = time.strftime("%H:%M:%S", time.localtime(retry_at))
-                st.warning(f"GitHub analysis paused until {when} because the API rate limit was reached.")
-            elif any(p.profiles for p in items):
+                st.warning(f"GitHub analysis paused until {when} because the API rate limit was reached "
+                           "(adding or changing a token lifts the pause).")
+                skip_reason = f"GitHub analysis not run: API rate limit reached, paused until {when}"
+            else:
                 credentials = github_enricher.GitHubCredentials(
                     tuple(tokens), token_sources=tokens, max_parallel_requests=github_parallel_requests,
                 )
-                gbar = st.progress(0.0, text="Finding GitHub repositories...")
-
-                def gh_progress(done: int, total: int) -> None:
-                    if total:
-                        gbar.progress(done / total, text=f"{done} of {total} repositories analysed")
-                    else:
-                        gbar.progress(0.0, text="Finding GitHub repositories...")
-
                 try:
                     requirement_entries = [(line.strip(), True) for line in relevance_text.splitlines() if line.strip()]
                     if not requirement_entries:
@@ -1314,29 +1755,59 @@ def main() -> None:
                 except (ValueError, DictionaryError, EngineUnavailable) as exc:
                     st.warning(f"GitHub relevance requirements ignored: {exc}")
                     required_groups = ()
-                rate = github_enricher.rate_limit_status(credentials)
-                budget = None
-                if rate is not None:
-                    needed = len({u.lower() for p in items for u in (p.profiles if all_profiles else p.profiles[:1])})
-                    budget = rate.budget()
-                    if needed > budget:
-                        st.warning(
-                            f"The GitHub API has {rate.remaining} of {rate.limit} requests left"
-                            f"{'' if rate.authenticated else ' (no token)'}. Listing the repositories for {needed} "
-                            f"distinct profiles needs at least one request each. Only the first {budget} profiles will "
-                            f"be listed now. The quota resets at {rate.reset_text()}."
-                        )
                 screening_config = st.session_state.get("ranking_config")
-                run_github(items, credentials, skip_forks, gh_progress, max_profiles=budget, rate=rate, all_profiles=all_profiles,
-                           max_repos=max_repos, required_groups=required_groups,
-                           initial_repo_budget=initial_repo_budget, exhaustive=exhaustive_gh, scan_method=scan_method,
-                           screening_threshold=screening_config[1] if screening_config else 60,
-                           min_matching_projects=screening_config[3] if screening_config and len(screening_config) > 3 else 2)
-                st.session_state["github_retry_at"] = max(
-                    credentials.retry_at, rate.reset if rate is not None and rate.remaining == 0 else 0,
-                )
-                st.session_state["github_max_repos"] = max_repos
+                pipeline = GitHubPipeline(credentials, dict(
+                    skip_forks=skip_forks, all_profiles=all_profiles, max_repos=max_repos,
+                    required_groups=required_groups, initial_repo_budget=initial_repo_budget,
+                    exhaustive=exhaustive_gh, scan_method=scan_method,
+                    screening_threshold=screening_config[1] if screening_config else 60,
+                    min_matching_projects=screening_config[3] if screening_config and len(screening_config) > 3 else 2,
+                ))
+
+        def show_progress(done: int, total: int) -> None:    # main thread only: Streamlit is not thread-safe
+            bar.progress(done / total, text=f"{done}/{total} processed")
+            if pipeline is not None:
+                gtext.caption(pipeline.status_text())
+
+        try:
+            items = run_batch(
+                entries, detector, workers,
+                progress_cb=show_progress,
+                matcher=matcher,
+                extractor=extractor,
+                blocked_accounts=parse_blocked_accounts(blocked_text),
+                gemini=gemini_client if use_gemini else None,
+                on_item=pipeline.add if pipeline is not None else None,
+            )
+        finally:
+            if pipeline is not None:
+                pipeline.close()                          # always release the worker, even if reading failed
+        bar.empty()
+        st.caption(github_group_message(items))
+
+        if skip_reason:
+            mark_github_skipped(items, skip_reason)
+        elif pipeline is not None:
+            if pipeline.submitted:
+                gbar = st.progress(0.0, text="Finishing the GitHub analysis...")
+
+                def tick(pipe: GitHubPipeline) -> None:
+                    done, total = pipe.repo_progress
+                    gbar.progress(done / total if total else 0.0, text=pipe.status_text())
+
+                pipeline.wait(tick)
                 gbar.empty()
+                gtext.empty()
+                finish_without_link(items)
+                for message in pipeline.warnings:
+                    st.warning(message)
+                if pipeline.errors:
+                    st.warning(f"GitHub analysis failed for some resumes: {pipeline.errors[0]}")
+                rate = pipeline.last_rate
+                st.session_state["github_retry_at"] = (max(
+                    credentials.retry_at, rate.reset if rate is not None and rate.remaining == 0 else 0,
+                ), token_key)
+                st.session_state["github_max_repos"] = max_repos
                 if credentials.retry_at > time.time():
                     when = time.strftime("%H:%M:%S", time.localtime(credentials.retry_at))
                     st.caption(f"GitHub API requests can resume after {when}.")
@@ -1344,6 +1815,9 @@ def main() -> None:
                     github_enricher.summarize(p.github for p in items if p.github is not None), rate,
                 )
             else:
+                pipeline.wait()
+                gtext.empty()
+                finish_without_link(items)
                 st.info("No GitHub profile was found in any resume, so there was nothing to analyse.")
         st.session_state["items"] = items
         st.session_state.pop("ranking_config", None)
@@ -1372,6 +1846,8 @@ def main() -> None:
         getattr(st, limits[0])(limits[1])
     github_infos = [p.github for p in items if p.github is not None]
     if github_infos:
+        if any(info.analysis_metrics.get("git_fallback_scans", 0) for info in github_infos):
+            st.caption("Some repositories were scanned through Git to preserve API quota for profile listings.")
         st.caption("GitHub repository analysis: "
                    f"{sum(info.cached_repos for info in github_infos)} cached, "
                    f"{sum(info.selected_repos for info in github_infos)} selected per candidate, "
@@ -1402,8 +1878,16 @@ def main() -> None:
                "use the XLSX download and File > Import > Upload. If importing CSV, untick 'Convert text to numbers, "
                "dates and formulas' to preserve phone numbers with leading zeros.")
     csv_cols = output_columns(df, include_diag)
+    st.download_button(
+        "Download full data (.json, nothing shortened)",
+        data=df[csv_cols].to_json(orient="records", force_ascii=False, indent=1).encode("utf-8"),
+        file_name="output_full.json", mime="application/json",
+    )
+    st.caption(f"Spreadsheet cells hold at most {sheet_cells.MAX_CELL_CHARS:,} characters. The CSV / XLSX keep the "
+               "strongest GitHub evidence entries of a longer cell and say how many were left out; the JSON "
+               "download has everything.")
     # Text only: mixed ""/number columns would otherwise break the table, and the table never shows more than the CSV.
-    st.dataframe(df[csv_cols].astype(str), hide_index=True)
+    st.dataframe(sheet_cells.fit_frame(df, csv_cols).astype(str), hide_index=True)
 
     failed = df[df["status"] != "ok"]
     if len(failed):

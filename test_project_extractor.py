@@ -95,6 +95,61 @@ class ProjectLayoutTests(unittest.TestCase):
                 "  • CRUD for student records.\n")
         self.assertEqual(self.names(text), ["AI-Powered Quiz Generator", "Student Management System"])
 
+    def test_following_section_headings_are_not_projects(self):
+        text = ("Hotel Booking System | Java, Spring Boot\n"
+                "  • Built room search APIs.\n"
+                "Online Quiz Platform | React.js, PostgreSQL\n"
+                "  • Built timed quizzes.\n"
+                "INTERESTS, HOBBIES\n"
+                "  Cricket, Chess, Travelling\n"
+                "EDUCATION\n"
+                "  B.Tech Computer Science, CGPA 8.2\n")
+        result = self.ext.extract(text)
+        self.assertEqual([p.name for p in result.projects], ["Hotel Booking System", "Online Quiz Platform"])
+        self.assertNotIn("Chess", result.projects[1].description)
+
+    def test_role_and_technology_labels_stay_with_their_project(self):
+        text = ("E-Commerce Web Platform\n"
+                "Developer\n"
+                "  • Built the catalogue and checkout.\n"
+                "Technologies / Tools Used\n"
+                "  React.js, Node.js, MongoDB\n\n"
+                "Online Code Judge\n"
+                "Developer\n"
+                "  • Built a sandboxed judge.\n"
+                "Technologies / Tools Used\n"
+                "  Spring Boot, Docker\n")
+        result = self.ext.extract(text)
+        self.assertEqual([p.name for p in result.projects], ["E-Commerce Web Platform", "Online Code Judge"])
+        self.assertIn("MongoDB", result.projects[0].technologies)
+        self.assertIn("Docker", result.projects[1].technologies)
+
+    def test_stray_labels_dates_and_grades_are_dropped(self):
+        text = ("CGPA\n"
+                "Real Estate Web Application | React.js, Node.js\n"
+                "  • Built property listings.\n"
+                "Live Demo\n"
+                "Feb\n"
+                "Weather App | JavaScript, HTML\n"
+                "  • Built a forecast page.\n")
+        self.assertEqual(self.names(text), ["Real Estate Web Application", "Weather App"])
+
+    def test_a_bare_technology_list_is_not_a_project_title(self):
+        text = ("AI Code Reviewer\n"
+                "React.js, Node.js, Express.js, MongoDB, JWT Authentication, REST APIs\n"
+                "  • Reviews pull requests with an LLM.\n"
+                "Land Classification\n"
+                "Python, Scikit-learn, OpenCV, NumPy, Pandas, QGIS, PCA\n"
+                "  • Classified satellite imagery.\n")
+        self.assertEqual(self.names(text), ["AI Code Reviewer", "Land Classification"])
+
+    def test_real_titles_that_start_with_label_words_are_kept(self):
+        text = ("Developer Portfolio — HTML5\n"
+                "  • Built a personal site.\n"
+                "Skills Tracker | React.js, Firebase\n"
+                "  • Tracks learning goals.\n")
+        self.assertEqual(self.names(text), ["Developer Portfolio", "Skills Tracker"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ from logging.handlers import RotatingFileHandler
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -47,7 +48,8 @@ GRAPHQL_MAX_BYTES = 2_000_000
 DUPLICATE_SIMILARITY = 0.85  # Jaccard similarity of source blobs that marks a re-uploaded copy
 DEFAULT_PARALLEL_GITHUB_REQUESTS = 20
 MAX_PARALLEL_GITHUB_REQUESTS = 32
-RepositoryScanMethod = Literal["clone", "api"]
+RepositoryScanMethod = Literal["clone", "api", "hybrid"]
+REPOSITORY_CORE_RESERVE = 100
 MAX_INITIAL_REPOS_PER_CANDIDATE = 15
 LOG_MAX_BYTES = 5_000_000
 LOG_BACKUPS = 3
@@ -93,8 +95,11 @@ MAX_MANIFEST_SIZE = 200_000
 MAX_SOURCE_SIZE = 500_000     # .py / .js / .ts ... (imports sit at the top; larger files are generated)
 MAX_CODE_SIZE = 5_000_000     # notebooks (outputs make them large)
 GIT_TIMEOUT = 90          # seconds before a stuck git command is killed
-CACHE_VERSION = "v6"      # bump when detection logic changes
-CACHE_FILE = "tech-cache.json"
+NETWORK_RETRIES = 3       # extra attempts after a transient connection error (SSL EOF, reset, timeout)
+NETWORK_RETRY_DELAY = 1.5  # seconds; multiplied by the attempt number
+CACHE_VERSION = "v7"      # bump when detection logic changes
+# SQLite database by default; set TECH_CACHE_PATH to keep it elsewhere (a .json path uses the old format).
+CACHE_FILE = os.environ.get("TECH_CACHE_PATH") or "tech-cache.db"
 # All temporary clones go under this one folder, so it can be excluded from antivirus scanning
 # (Windows Defender scans every file git writes, which slows clones down a lot).
 CLONE_ROOT = os.path.join(tempfile.gettempdir(), "tech-analyzer")
@@ -328,8 +333,10 @@ NODE_BACKEND = {"Express.js", "NestJS", "Fastify", "Koa.js"}
 JAVA_BACKEND = {"Spring Boot", "Servlets"}
 PYTHON_WEB = {"Django", "Flask", "FastAPI"}
 DOTNET_BACKEND = {"ASP.NET Core", "ASP.NET"}
+PHP_WEB = {"Laravel", "Symfony", "CodeIgniter", "CakePHP", "Yii"}
 MOBILE = {"Flutter", "React Native", "Android"}
-BACKEND_STACKS = (("node", NODE_BACKEND), ("java", JAVA_BACKEND), ("python", PYTHON_WEB), ("dotnet", DOTNET_BACKEND))
+BACKEND_STACKS = (("node", NODE_BACKEND), ("java", JAVA_BACKEND), ("python", PYTHON_WEB), ("dotnet", DOTNET_BACKEND),
+                  ("php", PHP_WEB))
 
 
 def stack_categories(technologies: list[str], implementation: Mapping | None = None) -> list[str]:
@@ -376,6 +383,11 @@ def stack_categories(technologies: list[str], implementation: Mapping | None = N
         has_backend = True
         dotnet_ui = frontend or bool({"Blazor", "Razor Views"} & t)
         cats.append(".NET Full Stack" if dotnet_ui else ".NET Backend")
+
+    if "php" in backends:
+        has_backend = True
+        php_ui = frontend or bool({"Blade Templates", "HTML Templates"} & t)
+        cats.append("PHP Full Stack" if php_ui else "PHP Backend")
 
     if frontend and not has_backend:
         cats.append("Frontend")
@@ -439,6 +451,7 @@ CONFIG_FILES = [
     (re.compile(r"schema\.prisma"), "Prisma"),
     (re.compile(r"firebase\.json"), "Firebase"),
     (re.compile(r"manage\.py"), "Django"),
+    (re.compile(r"artisan"), "Laravel"),                       # Laravel's command-line entry point
     (re.compile(r"jest\.config\.(js|mjs|cjs|ts)"), "Jest"),
     (re.compile(r"cypress\.config\.(js|mjs|cjs|ts)"), "Cypress"),
     (re.compile(r"playwright\.config\.(js|mjs|ts)"), "Playwright"),
@@ -471,7 +484,16 @@ DOCKER_FILES = {
 }
 JVM_BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts"}
 DOTNET_PROJECT_EXT = (".csproj", ".fsproj", ".vbproj")
-MANIFEST_FILES = {"package.json"} | PYTHON_MANIFESTS | DOCKER_FILES | JVM_BUILD_FILES
+MANIFEST_FILES = {"package.json", "composer.json"} | PYTHON_MANIFESTS | DOCKER_FILES | JVM_BUILD_FILES
+# composer.json package (exact, lowercase) -> technology in the dictionary. Kept narrow on purpose.
+COMPOSER_PACKAGES = {
+    "laravel/framework": "Laravel", "laravel/laravel": "Laravel",
+    "symfony/framework-bundle": "Symfony", "symfony/symfony": "Symfony",
+    "codeigniter4/framework": "CodeIgniter", "codeigniter/framework": "CodeIgniter",
+    "cakephp/cakephp": "CakePHP", "yiisoft/yii2": "Yii", "yiisoft/yii2-app-basic": "Yii",
+    "mongodb/mongodb": "MongoDB", "predis/predis": "Redis",
+    "firebase/php-jwt": "JWT", "tymon/jwt-auth": "JWT", "razorpay/razorpay": "Razorpay",
+}
 
 
 # =====================================================================
@@ -701,6 +723,29 @@ def detect_docker(content: str, techs: set[str]) -> None:
                 techs.add(tech)
 
 
+def inspect_composer_json(content: str) -> dict[str, str]:
+    """Technologies declared by one composer.json, mapped to their scope: ``runtime`` or ``dev``.
+
+    A composer.json always means PHP; Laravel and the other frameworks count only when listed as a dependency.
+    """
+    try:
+        data = json.loads(content)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    found: dict[str, str] = {"PHP": "runtime"}
+    for key, scope in (("require-dev", "dev"), ("require", "runtime")):    # runtime wins over dev
+        packages = data.get(key)
+        if not isinstance(packages, dict):
+            continue
+        for package in packages:
+            tech = COMPOSER_PACKAGES.get(str(package).lower())
+            if tech:
+                found[tech] = scope
+    return found
+
+
 def detect_jvm_build(content: str, techs: set[str]) -> None:
     """pom.xml / build.gradle: Spring Boot and the libraries Java projects usually list."""
     checks = {
@@ -801,6 +846,10 @@ class GitHubError(Exception):
     pass
 
 
+class _RepositoryQuotaReserved(GitHubError):
+    """Keep the remaining REST quota available for profile and repository listings."""
+
+
 class GitHubCredentials:
     """Share credentials, concurrency limits and cooldown across a GitHub batch."""
 
@@ -812,9 +861,13 @@ class GitHubCredentials:
         self._tokens: tuple[str | None, ...] = tuple(dict.fromkeys(tokens)) or (None,)
         self._token_sources = dict(token_sources or {})
         self._index = 0
+        self._invalid: set[int] = set()                  # tokens GitHub rejected (HTTP 401): never used again
+        self._limited_until: dict[int, float] = {}       # token index -> when its rate limit resets
         self._lock = threading.Lock()
         self.max_parallel_requests = max_parallel_requests
         self._request_slots = threading.BoundedSemaphore(max_parallel_requests)
+        self._core_remaining: int | None = None
+        self._core_reset = 0
         self.retry_at = 0.0
 
     @classmethod
@@ -825,10 +878,28 @@ class GitHubCredentials:
     def authenticated(self) -> bool:
         return self._tokens[0] is not None
 
+    def usable_tokens(self) -> tuple[str, ...]:
+        """Every configured token GitHub has not rejected (HTTP 401), in priority order."""
+        with self._lock:
+            return tuple(t for i, t in enumerate(self._tokens) if t and i not in self._invalid)
+
     @property
     def blocked(self) -> bool:
         with self._lock:
             return self.retry_at > time.time() or self._index >= len(self._tokens)
+
+    def _usable_index_locked(self, now: float, start: int) -> int | None:
+        """The next token, cyclically from ``start``, that GitHub has not rejected and that is not rate-limited."""
+        count = len(self._tokens)
+        for step in range(count):
+            i = (start + step) % count
+            if i not in self._invalid and self._limited_until.get(i, 0.0) <= now:
+                return i
+        return None
+
+    def _source(self, index: int) -> str:
+        token = self._tokens[index]
+        return self._token_sources.get(token, f"GitHub token #{index + 1}") if token else "unauthenticated requests"
 
     def _rate_limit_error(self) -> GitHubError:
         when = time.strftime("%H:%M:%S", time.localtime(self.retry_at))
@@ -837,9 +908,10 @@ class GitHubCredentials:
     def get(
         self, url: str, *, session: requests.Session | None = None, raw: bool = False,
         params: Mapping[str, str | int] | None = None, timeout: float | tuple[float, float] = 30,
-        count: bool = True,
+        count: bool = True, reserve_core: bool = False,
     ) -> requests.Response:
-        return self.request("GET", url, session=session, raw=raw, params=params, timeout=timeout, count=count)
+        return self.request("GET", url, session=session, raw=raw, params=params, timeout=timeout,
+                            count=count, reserve_core=reserve_core)
 
     def post(
         self, url: str, payload: Mapping, *, session: requests.Session | None = None,
@@ -851,7 +923,7 @@ class GitHubCredentials:
     def request(
         self, method: str, url: str, *, session: requests.Session | None = None, raw: bool = False,
         params: Mapping[str, str | int] | None = None, payload: Mapping | None = None,
-        timeout: float | tuple[float, float] = 30, count: bool = True,
+        timeout: float | tuple[float, float] = 30, count: bool = True, reserve_core: bool = False,
     ) -> requests.Response:
         if method == "POST":
             post = requests.post if session is None else session.post
@@ -861,30 +933,59 @@ class GitHubCredentials:
         while True:
             with self._request_slots:
                 with self._lock:
-                    if self.retry_at > time.time():
+                    now = time.time()
+                    if self.retry_at > now:
                         raise self._rate_limit_error()
+                    # Leave headroom for requests already admitted by other workers.
+                    if (reserve_core and self._core_reset > now and self._core_remaining is not None
+                            and self._core_remaining <= REPOSITORY_CORE_RESERVE + self.max_parallel_requests):
+                        raise _RepositoryQuotaReserved()
                     index = self._index
                     if index >= len(self._tokens):
                         raise GitHubError("GitHub token is invalid or expired. Check the configured tokens.")
+                    if self._limited_until.get(index, 0.0) > now:
+                        # The current token is still rate-limited: use another one whose limit has reset.
+                        alternative = self._usable_index_locked(now, index + 1)
+                        if alternative is None:
+                            self.retry_at = min(self._limited_until.get(i, now) for i in range(len(self._tokens))
+                                                if i not in self._invalid)
+                            raise self._rate_limit_error()
+                        self._index = index = alternative
+                        self._core_remaining, self._core_reset = None, 0
                     token = self._tokens[index]
 
-                source = (self._token_sources.get(token, f"GitHub token #{index + 1}")
-                          if token else "unauthenticated requests")
+                source = self._source(index)
                 accept = "application/vnd.github.raw+json" if raw else "application/vnd.github+json"
                 headers = {"Accept": accept, "X-GitHub-Api-Version": "2022-11-28"}
                 if token:
                     headers["Authorization"] = f"Bearer {token}"
                 if count:
                     record_api_request()
-                try:
-                    response = requester(url, headers=headers, params=params, timeout=timeout)
-                except requests.RequestException as exc:
-                    raise GitHubError(f"GitHub API request failed ({type(exc).__name__})") from None
+                response = None
+                for attempt in range(NETWORK_RETRIES + 1):
+                    try:
+                        response = requester(url, headers=headers, params=params, timeout=timeout)
+                        break
+                    except requests.RequestException as exc:
+                        # Connection-level failures are usually momentary (an SSL EOF under load, a reset socket);
+                        # a failed profile is far more costly than a short wait.
+                        transient = isinstance(exc, (requests.exceptions.SSLError, requests.exceptions.ConnectionError,
+                                                     requests.exceptions.Timeout))
+                        if not transient or attempt == NETWORK_RETRIES:
+                            raise GitHubError(f"GitHub API request failed ({type(exc).__name__})") from None
+                        logger.warning("GitHub request failed (%s); retry %d/%d", type(exc).__name__,
+                                       attempt + 1, NETWORK_RETRIES)
+                        time.sleep(NETWORK_RETRY_DELAY * (attempt + 1))
 
                 if response.status_code == 401:
                     with self._lock:
                         if self._index == index:
-                            self._index += 1
+                            self._invalid.add(index)
+                            count = len(self._tokens)
+                            following = next((i for i in ((index + 1 + s) % count for s in range(count))
+                                              if i not in self._invalid), None)
+                            self._index = count if following is None else following   # count = every token rejected
+                            self._core_remaining, self._core_reset = None, 0
                             logger.warning("GitHub rejected %s (HTTP 401)", source)
                     continue
 
@@ -901,13 +1002,40 @@ class GitHubCredentials:
                     if retry_after.isdecimal():
                         deadlines.append(now + max(int(retry_after), 1))
                     with self._lock:
-                        already_paused = self.retry_at > now
-                        self.retry_at = max(self.retry_at, max(deadlines, default=now + 60))
-                        if not already_paused:
-                            when = time.strftime("%H:%M:%S", time.localtime(self.retry_at))
-                            logger.warning("GitHub rate-limited %s (HTTP %d). Requests paused until %s",
-                                           source, response.status_code, when)
-                        raise self._rate_limit_error()
+                        if self._index == index:      # the first worker to see this token's limit handles it
+                            self._limited_until[index] = max(self._limited_until.get(index, 0.0),
+                                                             max(deadlines, default=now + 60))
+                            alternative = self._usable_index_locked(now, index + 1)
+                            if alternative is not None and alternative != index:
+                                self._index = alternative
+                                self._core_remaining, self._core_reset = None, 0
+                                logger.warning("GitHub rate-limited %s (HTTP %d); switching to %s",
+                                               source, response.status_code, self._source(alternative))
+                                continue
+                            # Every usable token is limited: pause until the earliest one resets.
+                            already_paused = self.retry_at > now
+                            self.retry_at = max(self.retry_at, min(
+                                self._limited_until.get(i, now) for i in range(len(self._tokens))
+                                if i not in self._invalid))
+                            if not already_paused:
+                                when = time.strftime("%H:%M:%S", time.localtime(self.retry_at))
+                                logger.warning("GitHub rate-limited %s (HTTP %d). Requests paused until %s",
+                                               source, response.status_code, when)
+                            raise self._rate_limit_error()
+                        if self.retry_at > now:
+                            raise self._rate_limit_error()
+                    continue          # another worker already moved to a different token: retry with it
+                if response.headers.get("x-ratelimit-resource") == "core":
+                    remaining = response.headers.get("x-ratelimit-remaining", "")
+                    reset = response.headers.get("x-ratelimit-reset", "")
+                    if remaining.isdecimal() and reset.isdecimal():
+                        with self._lock:
+                            if self._index == index and int(reset) >= self._core_reset:
+                                # Concurrent responses may arrive out of order within the same window.
+                                available, window = int(remaining), int(reset)
+                                if window == self._core_reset and self._core_remaining is not None:
+                                    available = min(available, self._core_remaining)
+                                self._core_remaining, self._core_reset = available, window
                 if response.status_code == 403:
                     logger.warning("GitHub denied access for %s (HTTP 403)", source)
                 return response
@@ -929,13 +1057,16 @@ GIT_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 class _GitHubRepositoryAPI:
-    def __init__(self, token: GitHubAuthorization) -> None:
+    def __init__(self, token: GitHubAuthorization, *, git_fallback: bool = False) -> None:
         self.credentials = GitHubCredentials.from_token(token)
         self.graphql_enabled = True   # switched off for the run if GitHub rejects GraphQL (e.g. its own quota)
+        self.git_fallback = git_fallback
+        self.clone_slots = threading.BoundedSemaphore(WORKERS) if git_fallback else None
 
     def _get(self, session: requests.Session, url: str, *, raw: bool = False,
              params: dict[str, str] | None = None) -> requests.Response:
-        response = self.credentials.get(url, session=session, raw=raw, params=params, timeout=(5, 25))
+        response = self.credentials.get(url, session=session, raw=raw, params=params, timeout=(5, 25),
+                                        reserve_core=self.git_fallback)
         if response.status_code == 409:
             raise EmptyRepositoryError("Repository is empty")
         if response.status_code in ACCESS_ERRORS:
@@ -1178,6 +1309,7 @@ INDIRECT_SCOPES = {"peer", "frozen"}
 # Not libraries: languages, build tools and markers. A repo with only these has no framework/library usage.
 NON_LIBRARY = (set(SOURCE_EXTENSIONS.values()) - FRONTEND) | {
     "Jupyter Notebook", "Jupyter", "Python", "GitHub Actions", "Docker", "Maven", "Gradle", ".NET", "HTML Templates",
+    "Blade Templates",
 }
 TOOLING = {"Jest", "Vitest", "Mocha", "Cypress", "Playwright", "JUnit", "xUnit", "NUnit", "PyTest", "Webpack", "Vite",
            "TypeScript", "Terraform"}
@@ -1234,6 +1366,12 @@ def _implementation(usage: Mapping[str, str], kinds: Mapping[str, set[str]], str
         backend["python"] += " used in source"
     elif python and structure["python_server_files"]:
         backend["python"] = f"{', '.join(python)} dependency + server files"
+
+    php = sorted(PHP_WEB & usage.keys())
+    if any(kinds[t] & {"config_file", "source_pattern"} for t in php):
+        backend["php"] = ", ".join(t for t in php if kinds[t] & {"config_file", "source_pattern"}) + " project files"
+    elif php and structure["php_files"]:
+        backend["php"] = f"{', '.join(php)} dependency + {structure['php_files']} PHP files"
 
     java = sorted(JAVA_BACKEND & usage.keys())
     if java and structure["java_files"]:
@@ -1292,7 +1430,7 @@ def analyze_repository(repo: dict, *, api: _GitHubRepositoryAPI | None = None) -
     evidence: list[dict] = []
     seen_paths: dict[tuple[str, str], dict] = {}
     structure = {"component_files": 0, "node_server_files": 0, "python_server_files": 0,
-                 "java_files": 0, "csharp_files": 0}
+                 "java_files": 0, "csharp_files": 0, "php_files": 0}
     source_files: list[str] = []
     signature: list[str] = []
     has_manifest = False
@@ -1429,6 +1567,8 @@ def analyze_repository(repo: dict, *, api: _GitHubRepositoryAPI | None = None) -
                 path_techs.add("JSP")
             if name.endswith(".cshtml"):
                 path_techs.add("Razor Views")
+            if name.endswith(".blade.php"):          # Blade templates exist only in Laravel projects
+                path_techs.update({"Laravel", "Blade Templates"})
             if name.endswith(".razor"):
                 path_techs.add("Blazor")
             if name.endswith(".ipynb"):
@@ -1458,6 +1598,8 @@ def analyze_repository(repo: dict, *, api: _GitHubRepositoryAPI | None = None) -
                     structure["java_files"] += 1
                 if ext == ".cs":
                     structure["csharp_files"] += 1
+                if ext == ".php":
+                    structure["php_files"] += 1
 
             if name in MANIFEST_FILES or name.endswith(DOTNET_PROJECT_EXT) or name == "packages.config":
                 manifests.append(file_path)
@@ -1497,6 +1639,9 @@ def analyze_repository(repo: dict, *, api: _GitHubRepositoryAPI | None = None) -
             if name == "package.json":
                 for tech, scope in inspect_package_json(content).items():
                     record({tech}, "dependency_manifest", rel, scope)
+            elif name == "composer.json":
+                for tech, scope in inspect_composer_json(content).items():
+                    record({tech}, "dependency_manifest", rel, scope)
             elif name in PYTHON_MANIFESTS:
                 detect_python_manifest(content, detected)
                 if name == "setup.py":
@@ -1535,6 +1680,15 @@ def analyze_repository(repo: dict, *, api: _GitHubRepositoryAPI | None = None) -
                     repo["full_name"], len(result["technologies"]), result.get("exclusion_reason", "no"),
                     result["analysis_seconds"])
         return result
+    except _RepositoryQuotaReserved:
+        # Release API connections before joining the bounded Git clone pool.
+        resources.close()
+        assert api is not None and api.clone_slots is not None
+        logger.info("REST quota reserved for listings; using Git clone for repo=%s", repo["full_name"])
+        with api.clone_slots:
+            result = analyze_repository(repo)
+        result["git_fallback"] = True
+        return result
     except EmptyRepositoryError:
         empty = True
         return finish()
@@ -1550,14 +1704,137 @@ def analyze_repository(repo: dict, *, api: _GitHubRepositoryAPI | None = None) -
 # =====================================================================
 
 class Cache:
-    def __init__(self, path: str = CACHE_FILE):
-        self.path = path
+    """Repository-analysis cache. A path ending in .db/.sqlite/.sqlite3 uses SQLite (stdlib, one
+    ``cache(key, value)`` table, written incrementally); any other path keeps the JSON file format.
+    An empty SQLite cache is seeded once from the sibling ``<name>.json`` if it exists."""
+
+    SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+    SHARED_PREFIXES = ("postgres://", "postgresql://")
+    SHARED_TABLE = "tech_cache"
+
+    def __init__(self, path: str | None = None):
+        """``path`` (or the ``TECH_CACHE_URL`` environment variable) may be a Postgres connection string:
+        the cache is then shared with every teammate using the same URL. Rows are looked up there first
+        (``prefetch``), new analyses are added on ``save`` and nothing is ever deleted. If the database
+        cannot be reached the run falls back to the local cache file."""
+        path = path or os.environ.get("TECH_CACHE_URL") or CACHE_FILE
         self.lock = threading.Lock()
+        self.shared = path.lower().startswith(self.SHARED_PREFIXES)
+        self.url = path if self.shared else ""
+        if self.shared and not self._ensure_shared():
+            self.shared = False
+            path = CACHE_FILE
+        self.path = path
+        self.use_sqlite = not self.shared and path.lower().endswith(self.SQLITE_SUFFIXES)
+        self._dirty: set[str] = set()
+        self.data: dict[str, dict] = {}
+        if self.shared:
+            pass  # rows are fetched on demand by prefetch(); the whole shared table is never loaded
+        elif self.use_sqlite:
+            self._load_sqlite()
+        else:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    self.data = json.load(f)
+            except (OSError, ValueError):
+                self.data = {}
+
+    # ---- SQLite backend ----
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=30)
+        conn.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        return conn
+
+    def _load_sqlite(self) -> None:
         try:
-            with open(path, encoding="utf-8") as f:
-                self.data: dict[str, dict] = json.load(f)
-        except (OSError, ValueError):
+            with closing(self._connect()) as conn:
+                for key, value in conn.execute("SELECT key, value FROM cache"):
+                    try:
+                        self.data[key] = json.loads(value)
+                    except ValueError:
+                        continue  # a damaged row is just a cache miss
+        except sqlite3.Error:
             self.data = {}
+        if not self.data:
+            legacy = os.path.splitext(self.path)[0] + ".json"
+            try:
+                with open(legacy, encoding="utf-8") as f:
+                    migrated = json.load(f)
+            except (OSError, ValueError):
+                return
+            if isinstance(migrated, dict) and migrated:
+                self.data = migrated
+                self._dirty = set(migrated)
+                self.save()
+
+    def _write_sqlite(self) -> None:
+        with closing(self._connect()) as conn, conn:
+            existing = {row[0] for row in conn.execute("SELECT key FROM cache")}
+            conn.executemany("DELETE FROM cache WHERE key = ?", [(k,) for k in existing - self.data.keys()])
+            to_write = self._dirty | (self.data.keys() - existing)
+            conn.executemany(
+                "INSERT OR REPLACE INTO cache (key, value) VALUES (?, ?)",
+                ((k, json.dumps(self.data[k], separators=(",", ":"))) for k in to_write if k in self.data),
+            )
+        self._dirty.clear()
+
+    # ---- Shared Postgres backend (never log self.url: it contains the password) ----
+    def _connect_shared(self):
+        import psycopg  # imported lazily: only needed when a shared database is configured
+        return psycopg.connect(self.url, connect_timeout=10)
+
+    def _ensure_shared(self) -> bool:
+        try:
+            with closing(self._connect_shared()) as conn, conn:
+                conn.execute(
+                    f"CREATE TABLE IF NOT EXISTS {self.SHARED_TABLE} ("
+                    "key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+            return True
+        except Exception as exc:  # noqa: BLE001 - driver missing, network down, bad credentials...
+            logger.warning("shared cache unavailable (%s); using the local cache file", type(exc).__name__)
+            return False
+
+    def prefetch(self, repos) -> int:
+        """Fetch the rows for ``repos`` from the shared database in a few queries; returns how many were found."""
+        if not self.shared:
+            return 0
+        with self.lock:
+            wanted = [k for k in {self.key(r) for r in repos} if k not in self.data]
+        found = 0
+        try:
+            with closing(self._connect_shared()) as conn:
+                for start in range(0, len(wanted), 500):
+                    rows = conn.execute(
+                        f"SELECT key, value FROM {self.SHARED_TABLE} WHERE key = ANY(%s)", (wanted[start:start + 500],))
+                    with self.lock:
+                        for key, value in rows:
+                            self.data[key] = value if isinstance(value, dict) else json.loads(value)
+                            found += 1
+        except Exception as exc:  # noqa: BLE001 - a failed lookup just means those repositories are analysed
+            logger.warning("shared cache lookup failed (%s); analysing instead", type(exc).__name__)
+        return found
+
+    def _write_shared(self) -> None:
+        """Add new analyses to the shared table (upsert); never deletes. Falls back to the local file on failure."""
+        with self.lock:
+            rows = [(k, json.dumps(self.data[k], separators=(",", ":"))) for k in self._dirty if k in self.data]
+        if not rows:
+            return
+        try:
+            with closing(self._connect_shared()) as conn, conn:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        f"INSERT INTO {self.SHARED_TABLE} (key, value) VALUES (%s, %s::jsonb) "
+                        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()", rows)
+            with self.lock:
+                self._dirty.difference_update(k for k, _ in rows)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("shared cache write failed (%s); keeping results in the local cache file", type(exc).__name__)
+            local = Cache(CACHE_FILE)
+            with self.lock:
+                local.data.update({k: self.data[k] for k, _ in rows})
+                local._dirty.update(k for k, _ in rows)
+            local.save()
 
     @staticmethod
     def key(repo: dict) -> str:
@@ -1572,10 +1849,16 @@ class Cache:
         if not result.get("error"):
             result["cache_refreshed_at"] = datetime.now(timezone.utc).isoformat()
             with self.lock:
-                self.data[self.key(repo)] = result
+                key = self.key(repo)
+                self.data[key] = result
+                self._dirty.add(key)
 
     def save(self) -> None:
-        """Write the cache, dropping entries no run can hit again: other detection versions and superseded pushes."""
+        """Write the cache, dropping entries no run can hit again: other detection versions and superseded pushes.
+        A shared (Postgres) cache is add-only: other people's rows are never pruned."""
+        if self.shared:
+            self._write_shared()
+            return
         with self.lock:
             latest: dict[str, tuple[str, str]] = {}
             for key, value in self.data.items():
@@ -1588,6 +1871,9 @@ class Cache:
                     latest[repo_id] = (key, stamp)
             keep = {key for key, _ in latest.values()}
             self.data = {key: value for key, value in self.data.items() if key in keep}
+            if self.use_sqlite:
+                self._write_sqlite()
+                return
             text = json.dumps(self.data, separators=(",", ":"))
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -1767,13 +2053,15 @@ def run_report(
     """Fill results with per-candidate scan budgets and optional deferred expansion.
 
     ``scan_method="api"`` requires a token and scans repository files without Git.
+    ``scan_method="hybrid"`` uses Git if available when the REST quota gets low.
     ``needs_more_evidence(person, analysed_repos)`` owns screening decisions;
     it is called after each stage and may request another deferred repo.
     """
     credentials = GitHubCredentials.from_token(token)
-    if scan_method == "api" and not credentials.authenticated:
+    if scan_method != "clone" and not credentials.authenticated:
         raise GitHubError("GitHub API repository scanning requires a token")
-    api = _GitHubRepositoryAPI(credentials) if scan_method == "api" else None
+    api = (_GitHubRepositoryAPI(credentials, git_fallback=scan_method == "hybrid" and bool(shutil.which("git")))
+           if scan_method != "clone" else None)
     scan_repository = partial(analyze_repository, api=api) if api is not None else analyze_repository
     configure_logging()
     started = time.perf_counter()
@@ -1877,6 +2165,7 @@ def run_report(
 
     results: dict[str, dict] = {}
     cache_started = time.perf_counter()
+    cache.prefetch(all_repos.values())  # shared database: one lookup for everything teammates already analysed
     for name, repo in all_repos.items():
         hit = cache.get(repo)
         if hit:
@@ -1971,6 +2260,7 @@ def run_report(
             logger.error("run=%s cache_save_failed=%s", run_id, type(exc).__name__)
     refresh()
     failures = sum(bool(results[name].get("error")) for name in selected if name in results)
+    git_fallback_scans = sum(bool(results[name].get("git_fallback")) for name in selected if name in results)
     deferred_count = sum(len(items) for items in deferred)
     metrics = {"profiles_processed": len(active), "repositories_discovered": sum(map(len, person_repos)),
                "scan_method": scan_method,
@@ -1978,7 +2268,8 @@ def run_report(
                "repositories_selected": len(selected), "repositories_deferred": deferred_count,
                "repositories_skipped_empty": empty_count, "successful_analyses": len(selected) - failures,
                "failed_analyses": failures,
-               "git_clones_avoided": len(all_repos) if api is not None else len(all_repos) - len(selected),
+               "git_fallback_scans": git_fallback_scans,
+               "git_clones_avoided": len(all_repos) - (git_fallback_scans if api is not None else len(selected)),
                "listing_seconds": listing_seconds, "cache_seconds": cache_seconds,
                "filtering_seconds": filtering_seconds,
                "clone_seconds": sum(float(results[name].get("clone_seconds", 0)) for name in selected if name in results),
@@ -1993,10 +2284,11 @@ def run_report(
         p["analysis_metrics"] = metrics
         logger.info("run=%s candidate=%s completed duration=%.2fs", run_id, p["_log_id"], metrics["total_seconds"])
     logger.info("run=%s summary method=%s profiles=%d discovered=%d cached=%d selected=%d deferred=%d empty=%d "
-                "success=%d failed=%d clones_avoided=%d reduction=%.1f%% api_requests=%d duration=%.2fs", run_id, scan_method,
+                "success=%d failed=%d clones_avoided=%d git_fallback=%d reduction=%.1f%% api_requests=%d duration=%.2fs",
+                run_id, scan_method,
                 metrics["profiles_processed"], metrics["repositories_discovered"], metrics["cache_hits"],
                 metrics["repositories_selected"], metrics["repositories_deferred"], metrics["repositories_skipped_empty"],
-                metrics["successful_analyses"], metrics["failed_analyses"], metrics["git_clones_avoided"],
+                metrics["successful_analyses"], metrics["failed_analyses"], metrics["git_clones_avoided"], git_fallback_scans,
                 100 * metrics["git_clones_avoided"] / max(len(all_repos), 1), metrics["api_requests"],
                 metrics["total_seconds"])
 

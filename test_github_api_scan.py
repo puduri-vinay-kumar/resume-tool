@@ -113,8 +113,71 @@ class GitHubAPIScanTests(unittest.TestCase):
         with self.assertRaisesRegex(analyzer.GitHubError, "requires a token"):
             analyzer.run_report([], None, scan_method="api")
 
+    def test_hybrid_switches_after_tree_read_and_leaves_api_available_for_listings(self):
+        repo = {**REPO, "clone_url": "https://github.com/alice/demo.git"}
+        tree = response({"truncated": False, "tree": [blob("requirements.txt", "manifest")]})
+        tree.headers.update({"X-RateLimit-Resource": "core", "X-RateLimit-Remaining": "100",
+                             "X-RateLimit-Reset": str(int(time.time()) + 600)})
+        credentials = analyzer.GitHubCredentials(("test-token",), max_parallel_requests=1)
+        sources = [("requirements.txt", "django\n"), ("manage.py", "import django\n")]
+
+        def git(args, **_kwargs):
+            return b"requirements.txt\0manage.py\0" if args[0] == "ls-tree" else b""
+
+        with tempfile.TemporaryDirectory() as folder:
+            cache = analyzer.Cache(str(Path(folder) / "cache.json"))
+            with (patch.object(analyzer, "CLONE_ROOT", folder),
+                  patch.object(analyzer, "Cache", return_value=cache),
+                  patch.object(analyzer.shutil, "which", return_value="git"),
+                  patch.object(analyzer, "git", side_effect=git) as mocked_git,
+                  patch.object(analyzer, "_checkout_contents", return_value=(pair for pair in sources)),
+                  patch.object(requests, "get", return_value=response([repo])) as listings,
+                  patch.object(requests.Session, "get", return_value=tree) as repo_requests):
+                info = github_enricher.analyze_profiles([["alice"]], credentials, scan_method="hybrid")[0]
+                self.assertEqual(info.status, "done")
+                self.assertIn("Django", info.tech_stack)
+                self.assertEqual(info.analysis_metrics["git_fallback_scans"], 1)
+                self.assertEqual(info.analysis_metrics["git_clones_avoided"], 0)
+                self.assertEqual(info.analysis_failures, 0)
+                repo_requests.assert_called_once()
+                self.assertEqual([call.args[0][0] for call in mocked_git.call_args_list].count("clone"), 1)
+                self.assertIsNotNone(cache.get(repo))
+                self.assertEqual(analyzer.list_repositories("alice", credentials), [repo])
+                self.assertEqual(listings.call_count, 2)
+
+    def test_hybrid_reports_secondary_rate_limit_without_cloning(self):
+        limited = response({"message": "You have exceeded a secondary rate limit"}, status=403)
+        api = analyzer._GitHubRepositoryAPI("test-token", git_fallback=True)
+        with (patch.object(requests.Session, "get", return_value=limited),
+              patch.object(analyzer, "git") as git):
+            result = analyzer.analyze_repository(REPO, api=api)
+        git.assert_not_called()
+        self.assertIn("rate limit reached", result["error"])
+
 
 class GitHubCredentialsTests(unittest.TestCase):
+    def test_reserve_uses_conservative_core_headers_for_the_current_window(self):
+        credentials = analyzer.GitHubCredentials(("test-token",), max_parallel_requests=1)
+        reset = int(time.time()) + 600
+
+        def quota(remaining, window, resource="core"):
+            reply = response({})
+            reply.headers.update({"X-RateLimit-Resource": resource, "X-RateLimit-Remaining": str(remaining),
+                                  "X-RateLimit-Reset": str(window)})
+            return reply
+
+        replies = [quota(100, reset), quota(999, reset), quota(999, reset + 300, "graphql"),
+                   quota(999, reset + 600), quota(998, reset + 600)]
+        with patch.object(requests, "get", side_effect=replies) as get:
+            for _ in range(3):
+                credentials.get(API_URL)
+            with self.assertRaises(analyzer._RepositoryQuotaReserved):
+                credentials.get(API_URL, reserve_core=True)
+            self.assertEqual(get.call_count, 3)
+            credentials.get(API_URL)
+            credentials.get(API_URL, reserve_core=True)
+        self.assertEqual(get.call_count, 5)
+
     def test_parallel_limit_is_shared_by_listing_and_file_requests(self):
         credentials = analyzer.GitHubCredentials(("test-token",), max_parallel_requests=2)
         start = threading.Barrier(5, timeout=5)
@@ -199,7 +262,7 @@ class GitHubCredentialsTests(unittest.TestCase):
             "WARNING:analyzer:GitHub rejected GITHUB_TOKENS entry #2 (HTTP 401)",
         ])
 
-    def test_retry_after_blocks_further_requests_without_switching_credentials(self):
+    def test_retry_after_pauses_only_when_every_token_is_limited(self):
         credentials = analyzer.GitHubCredentials(("primary", "backup"))
         limited = response({}, 429)
         limited.headers["Retry-After"] = "120"
@@ -212,11 +275,55 @@ class GitHubCredentialsTests(unittest.TestCase):
                 analyzer.list_repositories("alice", credentials)
 
         self.assertGreaterEqual(credentials.retry_at, started + 120)
-        self.assertEqual(get.call_count, 1)
-        self.assertEqual(get.call_args.kwargs["headers"]["Authorization"], "Bearer primary")
-        self.assertEqual(len(logs.output), 1)
-        self.assertIn("GitHub rate-limited GitHub token #1 (HTTP 429)", logs.output[0])
-        self.assertNotIn("primary", logs.output[0])
+        # The first token was limited, so the second was tried; once both were limited nothing more was sent.
+        self.assertEqual([call.kwargs["headers"]["Authorization"] for call in get.call_args_list],
+                         ["Bearer primary", "Bearer backup"])
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("GitHub rate-limited GitHub token #1 (HTTP 429); switching to GitHub token #2", logs.output[0])
+        self.assertIn("GitHub rate-limited GitHub token #2 (HTTP 429). Requests paused until", logs.output[1])
+        self.assertTrue(all("primary" not in line and "backup" not in line for line in logs.output))
+
+    def test_rate_limited_token_hands_over_to_the_next_token(self):
+        credentials = analyzer.GitHubCredentials(("primary", "backup"))
+        exhausted = response({}, 403)
+        exhausted.headers.update({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 900)})
+        with patch.object(requests, "get", side_effect=[exhausted, response({"ok": 1}), response({"ok": 2})]) as get:
+            first = credentials.get("https://api.github.com/user")
+            second = credentials.get("https://api.github.com/user")
+
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        self.assertEqual([call.kwargs["headers"]["Authorization"] for call in get.call_args_list],
+                         ["Bearer primary", "Bearer backup", "Bearer backup"])
+        self.assertEqual(credentials.retry_at, 0.0)           # nothing paused: a token was still available
+        self.assertFalse(credentials.blocked)
+
+    def test_a_limited_token_is_used_again_after_its_reset(self):
+        credentials = analyzer.GitHubCredentials(("primary", "backup"))
+        exhausted = response({}, 403)
+        exhausted.headers.update({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 900)})
+        backup_limited = response({}, 429)
+        backup_limited.headers["Retry-After"] = "900"
+        with patch.object(requests, "get", side_effect=[exhausted, response({}), backup_limited, response({})]) as get:
+            credentials.get("https://api.github.com/user")        # primary limited -> backup
+            credentials._limited_until[0] = 0.0                    # primary's window has reset
+            credentials.get("https://api.github.com/user")        # backup limited -> back to primary
+
+        self.assertEqual([call.kwargs["headers"]["Authorization"] for call in get.call_args_list],
+                         ["Bearer primary", "Bearer backup", "Bearer backup", "Bearer primary"])
+
+    def test_rejected_tokens_are_skipped_for_good_even_when_rotating(self):
+        credentials = analyzer.GitHubCredentials(("dead", "primary", "backup"))
+        exhausted = response({}, 403)
+        exhausted.headers.update({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 900)})
+        sequence = [response({}, 401), exhausted, response({}), response({})]
+        with patch.object(requests, "get", side_effect=sequence) as get:
+            credentials.get("https://api.github.com/user")        # dead -> primary (limited) -> backup
+            credentials._limited_until.clear()                     # every window has reset
+            credentials.get("https://api.github.com/user")
+
+        used = [call.kwargs["headers"]["Authorization"] for call in get.call_args_list]
+        self.assertEqual(used, ["Bearer dead", "Bearer primary", "Bearer backup", "Bearer backup"])
+        self.assertNotIn("Bearer dead", used[1:])
 
     def test_primary_limit_uses_the_reset_time(self):
         credentials = analyzer.GitHubCredentials(("primary", "backup"))

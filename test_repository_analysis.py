@@ -183,6 +183,93 @@ class TechnologyExtractionTests(unittest.TestCase):
         self.assertEqual(vue["categories"], ["Frontend"])
 
 
+COMPOSER_LARAVEL = json.dumps({"require": {"php": "^8.2", "laravel/framework": "^11.0"},
+                               "require-dev": {"phpunit/phpunit": "^11"}})
+
+
+class PhpLaravelTests(unittest.TestCase):
+    def test_laravel_project_detects_php_and_laravel(self):
+        result = scan({
+            "composer.json": COMPOSER_LARAVEL,
+            "artisan": "#!/usr/bin/env php\n<?php\n",
+            "app/Http/Controllers/PostController.php": "<?php\nnamespace App\\Http\\Controllers;\n",
+            "routes/web.php": "<?php\nuse Illuminate\\Support\\Facades\\Route;\n",
+            "resources/views/welcome.blade.php": "<h1>Hi</h1>",
+        }, meta("blog", "PHP"))
+        self.assertNotIn("error", result)
+        self.assertIn("PHP", result["technologies"])
+        self.assertIn("Laravel", result["technologies"])
+        self.assertEqual(result["technology_usage"]["Laravel"], "direct")
+        self.assertIn("php", result["implementation"]["backend"])
+        self.assertIn("PHP Full Stack", result["categories"])
+        self.assertFalse(result["excluded"])
+
+    def test_laravel_dependency_in_composer_json_alone_with_php_files(self):
+        result = scan({"composer.json": COMPOSER_LARAVEL, "index.php": "<?php echo 1;\n",
+                       "src/Shop.php": "<?php class Shop {}\n"})
+        self.assertIn("Laravel", result["technologies"])
+        self.assertIn("PHP Backend", result["categories"])
+        evidence = [e for e in result["technology_evidence"] if e["technology"] == "Laravel"]
+        self.assertEqual([e["type"] for e in evidence], ["dependency_manifest"])
+        self.assertEqual(evidence[0]["path"], "composer.json")
+
+    def test_plain_php_is_detected_without_inventing_a_framework(self):
+        result = scan({"index.php": "<?php echo 'hi';\n", "db.php": "<?php $c = 1;\n", "style.css": "a{}"},
+                      meta("shop", "PHP"))
+        self.assertIn("PHP", result["technologies"])
+        self.assertNotIn("Laravel", result["technologies"])
+        self.assertFalse({"PHP Backend", "PHP Full Stack"} & set(result["categories"]))
+
+    def test_composer_json_without_laravel_does_not_report_laravel(self):
+        result = scan({"composer.json": json.dumps({"require": {"vlucas/phpdotenv": "^5"}}),
+                       "index.php": "<?php\n", "app.php": "<?php\n"})
+        self.assertIn("PHP", result["technologies"])
+        self.assertNotIn("Laravel", result["technologies"])
+
+    def test_invalid_composer_json_is_ignored(self):
+        self.assertEqual(analyzer.inspect_composer_json("{not json"), {})
+        self.assertEqual(analyzer.inspect_composer_json("[]"), {})
+        self.assertEqual(analyzer.inspect_composer_json(COMPOSER_LARAVEL),
+                         {"PHP": "runtime", "Laravel": "runtime"})
+
+
+class NetworkRetryTests(unittest.TestCase):
+    URL = "https://api.github.com/users/octocat"
+
+    def _response(self):
+        response = requests.Response()
+        response.status_code = 200
+        return response
+
+    def test_transient_ssl_error_is_retried_and_succeeds(self):
+        calls = []
+
+        def flaky(url, **kwargs):
+            calls.append(url)
+            if len(calls) < 3:
+                raise requests.exceptions.SSLError("UNEXPECTED_EOF_WHILE_READING")
+            return self._response()
+
+        with patch.object(analyzer, "NETWORK_RETRY_DELAY", 0), patch("analyzer.requests.get", side_effect=flaky):
+            response = analyzer.GitHubCredentials(()).get(self.URL)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(calls), 3)
+
+    def test_persistent_connection_failure_reports_the_error_after_retries(self):
+        with patch.object(analyzer, "NETWORK_RETRY_DELAY", 0), \
+             patch("analyzer.requests.get", side_effect=requests.exceptions.SSLError("EOF")) as get:
+            with self.assertRaisesRegex(analyzer.GitHubError, "SSLError"):
+                analyzer.GitHubCredentials(()).get(self.URL)
+        self.assertEqual(get.call_count, analyzer.NETWORK_RETRIES + 1)
+
+    def test_non_transient_request_error_is_not_retried(self):
+        with patch.object(analyzer, "NETWORK_RETRY_DELAY", 0), \
+             patch("analyzer.requests.get", side_effect=requests.exceptions.InvalidURL("bad")) as get:
+            with self.assertRaises(analyzer.GitHubError):
+                analyzer.GitHubCredentials(()).get(self.URL)
+        self.assertEqual(get.call_count, 1)
+
+
 class RepositoryFilterTests(unittest.TestCase):
     def test_dsa_practice_is_excluded_but_named_projects_with_implementation_are_kept(self):
         practice = scan({f"problem_{i}.cpp": "int main(){}" for i in range(6)}, meta("leetcode-solutions", "C++"))
@@ -318,6 +405,88 @@ class APIScanTests(unittest.TestCase):
         self.assertIn("private, deleted or renamed", gone["error"])
 
 
+class _FakePostgres:
+    """In-memory stand-in for the shared table: one instance = one database shared by several Cache objects."""
+
+    def __init__(self):
+        self.rows: dict[str, str] = {}
+        self.fail = False
+
+    def connect(self):
+        if self.fail:
+            raise OSError("database down")
+        db = self
+
+        class Cursor:
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+            def executemany(self, sql, rows):
+                for key, value in rows:
+                    db.rows[key] = value
+
+        class Conn:
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+            def close(self): pass
+            def cursor(self): return Cursor()
+            def execute(self, sql, params=()):
+                if sql.startswith("SELECT"):
+                    return [(k, json.loads(db.rows[k])) for k in params[0] if k in db.rows]
+                return []
+
+        return Conn()
+
+
+class SharedCacheTests(unittest.TestCase):
+    URL = "postgresql://user:secret@example.neon.tech/db?sslmode=require"
+
+    def make(self, db):
+        with patch.object(analyzer.Cache, "_connect_shared", lambda self: db.connect()):
+            return analyzer.Cache(self.URL)
+
+    def test_teammates_reuse_each_others_results_and_nothing_is_deleted(self):
+        db = _FakePostgres()
+        repo = {"id": 7, "pushed_at": "2026-01-01"}
+        with patch.object(analyzer.Cache, "_connect_shared", lambda self: db.connect()):
+            alice = analyzer.Cache(self.URL)
+            self.assertTrue(alice.shared)
+            alice.set(repo, {"repository": "a/b", "categories": []})
+            alice.set(dict(repo, pushed_at="2026-02-01"), {"repository": "a/b", "categories": []})
+            alice.save()
+            self.assertEqual(len(db.rows), 2)  # the superseded push is kept: shared rows are add-only
+            bob = analyzer.Cache(self.URL)
+            self.assertIsNone(bob.get(repo))  # nothing loaded until prefetch
+            self.assertEqual(bob.prefetch([repo, {"id": 8, "pushed_at": None}]), 1)
+            self.assertEqual(bob.get(repo)["repository"], "a/b")
+            self.assertIsNone(bob.get({"id": 8, "pushed_at": None}))
+
+    def test_unreachable_database_falls_back_to_the_local_file(self):
+        db = _FakePostgres()
+        db.fail = True
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(analyzer, "CACHE_FILE", os.path.join(temp, "local.db")), \
+                patch.object(analyzer.Cache, "_connect_shared", lambda self: db.connect()):
+            cache = analyzer.Cache(self.URL)
+            self.assertFalse(cache.shared)
+            self.assertEqual(cache.prefetch([{"id": 1}]), 0)
+            repo = {"id": 7, "pushed_at": "2026-01-01"}
+            cache.set(repo, {"repository": "a/b", "categories": []})
+            cache.save()
+            self.assertIsNotNone(analyzer.Cache(os.path.join(temp, "local.db")).get(repo))
+
+    def test_failed_write_keeps_results_locally(self):
+        db = _FakePostgres()
+        repo = {"id": 7, "pushed_at": "2026-01-01"}
+        with tempfile.TemporaryDirectory() as temp, patch.object(analyzer, "CACHE_FILE", os.path.join(temp, "local.db")):
+            cache = self.make(db)
+            self.assertTrue(cache.shared)
+            cache.set(repo, {"repository": "a/b", "categories": []})
+            db.fail = True
+            with patch.object(analyzer.Cache, "_connect_shared", lambda self: db.connect()):
+                cache.save()  # must not raise
+            self.assertIsNotNone(analyzer.Cache(os.path.join(temp, "local.db")).get(repo))
+
+
 class CacheTests(unittest.TestCase):
     def test_save_drops_old_versions_and_superseded_pushes(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -329,6 +498,23 @@ class CacheTests(unittest.TestCase):
             cache.save()
             saved = json.loads(Path(temp, "cache.json").read_text(encoding="utf-8"))
         self.assertEqual(list(saved), [f"{analyzer.CACHE_VERSION}:7:2026-02-01"])
+
+    def test_sqlite_cache_round_trips_prunes_and_migrates_json(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = os.path.join(temp, "cache.db")
+            legacy_key = f"{analyzer.CACHE_VERSION}:9:2026-01-01"
+            Path(temp, "cache.json").write_text(
+                json.dumps({legacy_key: {"repository": "x/y", "categories": []}}), encoding="utf-8")
+            cache = analyzer.Cache(db)  # empty DB: seeded from cache.json
+            self.assertIn(legacy_key, cache.data)
+            repo = {"id": 7, "pushed_at": "2026-01-01"}
+            cache.data["v1:7:old"] = {"categories": []}
+            cache.set(repo, {"repository": "a/b", "categories": []})
+            cache.set(dict(repo, pushed_at="2026-02-01"), {"repository": "a/b", "categories": []})
+            cache.save()
+            reloaded = analyzer.Cache(db)
+            self.assertEqual(sorted(reloaded.data), sorted([legacy_key, f"{analyzer.CACHE_VERSION}:7:2026-02-01"]))
+            self.assertIsNotNone(reloaded.get(dict(repo, pushed_at="2026-02-01")))
 
 
 if __name__ == "__main__":
