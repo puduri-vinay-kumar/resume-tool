@@ -114,10 +114,10 @@ that used Gemini are listed in the `gemini_assist` column. `GEMINI_MODEL`
 (default `gemini-3.5-flash-lite`) and `GEMINI_MAX_CALLS` (spend cap, default
 500) tune it.
 
-**Steps.** Pick a role type, then tick any of *Resume analysis*, *GitHub
-analysis* and *Rank candidates*. GitHub can run on its own from pasted GitHub
-links or from a results CSV. The role type only changes how ranking weighs the
-evidence; whether GitHub is analysed and counted is your choice.
+**Steps.** Tick any of *Resume analysis*, *GitHub analysis* and *Rank
+candidates*. GitHub can run on its own from pasted GitHub links or from a
+results CSV. Ranking asks for a job description or skills; whether GitHub is
+analysed and counted is your choice.
 
 **Shortlist for a job.** Enter the must-have skills to rank every candidate for
 free and see the top N. Optionally, Gemini (`GEMINI_REVIEW_MODEL`, default

@@ -77,6 +77,17 @@ class ProjectRecoveryTests(unittest.TestCase):
         self.assertEqual(item.row["project_names"], "Expense Tracker")
         self.assertEqual(item.row["gemini_assist"], "projects")
 
+    def test_tools_named_further_down_a_project_are_kept(self):
+        text = ("PROJECTS\nExpense Tracker\n- Built with Django.\n- Tracks monthly spending.\n"
+                "- Tested with Cypress.\n\nWeather Dashboard\n- Built with React.\n")
+        fake = FakeGemini(projects=[
+            {"name": name, "description": "", "technologies": [], "dates": ""}
+            for name in ("Expense Tracker", "Weather Dashboard")])
+        tracker, weather = run(text, fake).project_result.projects
+        self.assertIn("Cypress", tracker.technologies)
+        self.assertNotIn("Cypress", weather.technologies)
+        self.assertIn("React", weather.technologies)
+
     def test_an_empty_answer_means_no_projects(self):
         item = run(WITH_PROJECTS, FakeGemini(projects=[]))
         self.assertEqual(item.row["num_projects"], 0)

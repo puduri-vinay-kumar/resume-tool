@@ -1,4 +1,4 @@
-"""Role types, and running resume analysis, GitHub analysis and ranking independently (no network)."""
+"""Running resume analysis, GitHub analysis and ranking independently (no network)."""
 import unittest
 
 import pandas as pd
@@ -59,14 +59,6 @@ class StepTests(unittest.TestCase):
 
     def paste_resume(self, at):
         at.text_area(key="pasted").input("9876501234, https://example.com/r.txt").run()
-
-    def test_changing_the_role_leaves_the_github_choice_alone(self):
-        at = open_app()
-        for choice in (True, False):
-            tick(at, "GitHub analysis").set_value(choice).run()
-            for role in jd_ranker.ROLE_TYPES:
-                at.selectbox(key="role_type").select(role).run()
-                self.assertEqual(tick(at, "GitHub analysis").value, choice, role)
 
     def test_resume_analysis_alone(self):
         at = open_app()
@@ -131,24 +123,24 @@ class GitHubInputTests(unittest.TestCase):
         self.assertEqual(item.project_result["projects"][0]["project_name"], "Expense Tracker")
 
 
-class RoleRankingTests(unittest.TestCase):
+class RankingWeightTests(unittest.TestCase):
     ROWS = [{"phone": "code", "github_tech_stack": "AWS", "tech_skills": ""},
             {"phone": "certified", "tech_certifications": "AWS", "tech_skills": ""}]
 
-    def rank(self, role, **changes):
+    def rank(self, **changes):
         matcher = TechnologyMatcher()
-        return jd_ranker.rank(self.ROWS, [("AWS",)], [], matcher, {**jd_ranker.ROLE_TYPES[role], **changes})
+        return jd_ranker.rank(self.ROWS, [("AWS",)], [], matcher, {**jd_ranker.DEFAULT_WEIGHTS, **changes})
 
-    def test_certifications_count_more_for_cloud_roles(self):
-        self.assertEqual(self.rank("Cloud (AWS / Azure / GCP)")[0]["phone"], "certified")
+    def test_github_counts_more_than_a_certification_by_default(self):
+        self.assertEqual([r["phone"] for r in self.rank()], ["code", "certified"])
+
+    def test_certifications_can_be_given_more_weight(self):
+        self.assertEqual(self.rank(certifications=25)[0]["phone"], "certified")
 
     def test_github_is_ignored_when_left_out(self):
-        first, second = self.rank("Software / Data / AI-ML", github=0)
+        first, second = self.rank(github=0)
         self.assertEqual((first["phone"], second["must_have_matched"], second["in_github"]),
                          ("certified", "0 of 1", ""))
-
-    def test_github_counts_for_software_roles(self):
-        self.assertEqual(self.rank("Software / Data / AI-ML")[0]["phone"], "code")
 
     def test_github_can_be_left_out_of_the_gemini_profile(self):
         row = {"tech_skills": "SQL", "github_tech_stack": "React"}

@@ -17,7 +17,7 @@ from typing import Iterable, Mapping
 
 from technology_matcher import TechnologyMatcher, normalize_surface
 
-__all__ = ["DEFAULT_WEIGHTS", "RESULT_COLUMNS", "ROLE_TYPES", "candidate_profile", "parse_skills", "rank", "skills_from_jd"]
+__all__ = ["DEFAULT_WEIGHTS", "RESULT_COLUMNS", "candidate_profile", "parse_skills", "rank", "skills_from_jd"]
 
 # evidence source -> output columns it is read from
 SOURCES = {
@@ -28,15 +28,6 @@ SOURCES = {
     "listed": ("tech_skills", "tech_certifications", "tech_achievements", "technologies"),
 }
 DEFAULT_WEIGHTS = {"experience": 35, "projects": 35, "github": 20, "certifications": 0, "listed": 10}
-_INFRA_WEIGHTS = {"experience": 30, "projects": 25, "github": 10, "certifications": 25, "listed": 10}
-# Role type -> how much each kind of evidence counts. Whether GitHub is used at all is the recruiter's choice.
-ROLE_TYPES = {
-    "Software / Data / AI-ML": DEFAULT_WEIGHTS,
-    "QA / Testing": {"experience": 40, "projects": 30, "github": 10, "certifications": 10, "listed": 10},
-    "Cybersecurity": _INFRA_WEIGHTS,
-    "Cloud (AWS / Azure / GCP)": _INFRA_WEIGHTS,
-    "Networking": _INFRA_WEIGHTS,
-}
 GOOD_TO_HAVE_SHARE = 10          # of the 100-point score, when good-to-have skills are given
 
 RESULT_COLUMNS = [

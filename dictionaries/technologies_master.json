@@ -642,8 +642,6 @@
   "implies": {
     "REST Assured": ["API Testing", "Automation Testing"],
     "Katalon": ["Automation Testing"],
-    "Manual Testing": ["Software Testing"],
-    "Automation Testing": ["Software Testing"],
     "Network Security": ["Cybersecurity", "Computer Networking"],
     "Information Security": ["Cybersecurity"],
     "Ethical Hacking": ["Cybersecurity"],

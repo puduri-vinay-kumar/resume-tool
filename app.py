@@ -853,6 +853,21 @@ def _apply_gemini_experience(row: dict, found: list[dict], matcher: TechnologyMa
     fill_experience_columns(row)
 
 
+def _rule_technologies(name: str, others: list[str], previous: ProjectExtractionResult | None) -> list[str]:
+    """Technologies the rules found for the project called ``name``. Gemini only summarises a project, so a tool named
+    further down would otherwise be lost. Nothing is taken unless exactly one rule-based project has this title and
+    its text does not also hold one of the ``others`` (two projects the rules ran together)."""
+    def key(value: str) -> str:
+        return "".join(c for c in value.lower() if c.isalnum())
+
+    wanted = key(name)
+    found = [p for p in (previous.projects if previous else [])
+             if wanted and key(p.name) and (key(p.name).startswith(wanted) or wanted.startswith(key(p.name)))]
+    if len(found) != 1 or any(key(other) in key(found[0].description) for other in others if key(other)):
+        return []
+    return found[0].technologies
+
+
 def _gemini_projects(gemini, text: str, row: dict, previous: ProjectExtractionResult | None,
                      matcher: TechnologyMatcher) -> ProjectExtractionResult | None:
     """Projects as listed by Gemini, replacing the rule-based ``previous`` result; ``previous`` if the call fails.
@@ -880,7 +895,9 @@ def _gemini_projects(gemini, text: str, row: dict, previous: ProjectExtractionRe
             continue
         listed = item["technologies"]
         blob = "\n".join([item["name"], item["description"], ", ".join(listed)])
-        names = _unique(m.name for m in matcher.find_all(blob) if m.name in in_resume)
+        others = [other["name"] for other in answer["projects"] if other is not item]
+        names = _unique([*(m.name for m in matcher.find_all(blob) if m.name in in_resume),
+                         *_rule_technologies(item["name"], others, previous)])
         unknown = [t for t in listed if not matcher.find_all(t)]
         start, end = gemini_fallback.locate(item["name"], text)
         projects.append(project_extractor.Project(
@@ -1472,7 +1489,7 @@ def render_github_input(st) -> list[Processed]:
     return github_items((str(a).strip(), str(b).strip()) for a, b in zip(frame[phone_col], frame[link_col]))
 
 
-def render_rank_step(st, current: pd.DataFrame | None, role: str) -> None:
+def render_rank_step(st, current: pd.DataFrame | None) -> None:
     """Ranking on its own: the results of the last run, or an uploaded results CSV."""
     st.subheader("Rank candidates")
     label = "Rank a saved results CSV instead (optional)" if current is not None else "Results CSV to rank"
@@ -1481,7 +1498,7 @@ def render_rank_step(st, current: pd.DataFrame | None, role: str) -> None:
         if current is None:
             st.info("Upload a results CSV, or tick 'Resume analysis' or 'GitHub analysis' and run it first.")
         else:
-            render_jd_ranking(st, current, "run", role)
+            render_jd_ranking(st, current, "run")
         return
     try:
         previous = pd.read_csv(saved, dtype=str, keep_default_na=False)
@@ -1489,7 +1506,7 @@ def render_rank_step(st, current: pd.DataFrame | None, role: str) -> None:
         st.error(f"Could not read CSV: {e}")
         return
     if "tech_skills" in previous.columns or "github_tech_stack" in previous.columns:
-        render_jd_ranking(st, previous, "saved", role)
+        render_jd_ranking(st, previous, "saved")
     else:
         st.error("This is not a results file from this tool. Upload the output CSV, not the input list.")
 
@@ -1878,7 +1895,7 @@ def render_candidate_ranking(st, df: pd.DataFrame, include_diag: bool, excel_pho
     return ranked
 
 
-def render_jd_ranking(st, df: pd.DataFrame, key: str, role: str = "Software / Data / AI-ML") -> None:
+def render_jd_ranking(st, df: pd.DataFrame, key: str) -> None:
     """Rank the candidates in ``df`` against skills typed in or picked from a job description."""
     matcher = TechnologyMatcher()
     jd_key, must_key, good_key = f"{key}_jd", f"{key}_must", f"{key}_good"
@@ -1894,17 +1911,15 @@ def render_jd_ranking(st, df: pd.DataFrame, key: str, role: str = "Software / Da
                              placeholder="Python, Django or FastAPI, SQL",
                              help="Separate skills with commas. Write 'Django or FastAPI' when either one is fine.")
     good_text = st.text_area("Good-to-have skills", key=good_key, height=70, placeholder="Docker, AWS")
-    defaults = jd_ranker.ROLE_TYPES[role]
     use_github = st.checkbox("Count GitHub in ranking", value=True, key=f"{key}_use_github",
                              help="Untick to rank on the resume only, for example for roles where code does not matter.")
     with st.expander("How the score works"):
         st.write("Candidates with more must-have skills come first. Among those, the score is higher when a skill "
-                 f"is shown in more places. These are the settings for **{role}**; set a place to 0 to ignore it:")
+                 "is shown in more places. Change how much each place counts, or set it to 0 to ignore it:")
         labels = {"experience": "Work experience / internship", "projects": "Projects", "github": "GitHub code",
                   "certifications": "Certifications", "listed": "Mentioned on resume"}
         weights = {
-            # the key includes the role, so changing the role shows its own settings
-            source: column.number_input(labels[source], 0, 100, defaults[source], key=f"{key}_{source}_{role}",
+            source: column.number_input(labels[source], 0, 100, jd_ranker.DEFAULT_WEIGHTS[source], key=f"{key}_{source}",
                                         disabled=source == "github" and not use_github)
             for source, column in zip(labels, st.columns(len(labels)))
         }
@@ -2105,8 +2120,6 @@ def main() -> None:
     st.set_page_config(page_title="Resume Extractor Tester", layout="wide")
     st.title("Resume Shortlisting")
     st.caption("Run any step on its own, or several together; they run in the order shown.")
-    role = st.selectbox("Role type", list(jd_ranker.ROLE_TYPES), key="role_type",
-                        help="Sets what ranking gives weight to. For example, certifications count more for Cloud roles.")
     st.write("**What do you want to do?**")
     c1, c2, c3 = st.columns(3)
     do_resume = c1.checkbox("Resume analysis", value=True, key="do_resume")
@@ -2427,7 +2440,7 @@ def main() -> None:
     if not items:
         if do_rank:
             st.divider()
-            render_rank_step(st, None, role)
+            render_rank_step(st, None)
         return
 
     df = to_dataframe(items, st.session_state.get("include_raw", False))
@@ -2462,7 +2475,7 @@ def main() -> None:
 
     st.divider()
     if do_rank:
-        render_rank_step(st, df, role)
+        render_rank_step(st, df)
 
     if st.checkbox("Show advanced ranking (P1 / P2 / P3)"):
         ranked = render_candidate_ranking(st, df, include_diag, excel_phone)
