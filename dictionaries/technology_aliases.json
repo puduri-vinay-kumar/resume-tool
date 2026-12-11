@@ -489,5 +489,15 @@
   "functional": "Functional Testing",
   "e2e testing": "End-to-End Testing",
   "end to end testing": "End-to-End Testing",
-  "system testing": "Integration Testing"
+  "system testing": "Integration Testing",
+  "computer networks": "Computer Networking",
+  "computer network": "Computer Networking",
+  "networking fundamentals": "Computer Networking",
+  "network fundamentals": "Computer Networking",
+  "cyber security": "Cybersecurity",
+  "cyber-security": "Cybersecurity",
+  "pentesting": "Penetration Testing",
+  "pen testing": "Penetration Testing",
+  "firewalls": "Firewall",
+  "owasp top 10": "OWASP"
 }

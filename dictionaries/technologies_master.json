@@ -457,7 +457,17 @@
       "Nmap",
       "Burp Suite",
       "Metasploit",
-      "Kali Linux"
+      "Kali Linux",
+      "Cybersecurity",
+      "Network Security",
+      "Information Security",
+      "Ethical Hacking",
+      "Penetration Testing",
+      "Vulnerability Assessment",
+      "Cryptography",
+      "Firewall",
+      "SIEM",
+      "OWASP"
     ],
     "Operating Systems": [
       "Linux",
@@ -501,6 +511,7 @@
       "Text-to-Speech"
     ],
     "Networking": [
+      "Computer Networking",
       "TCP/IP",
       "DNS",
       "DHCP",
@@ -607,6 +618,20 @@
     "Functional"
   ],
   "implies": {
+    "Network Security": ["Cybersecurity", "Computer Networking"],
+    "Information Security": ["Cybersecurity"],
+    "Ethical Hacking": ["Cybersecurity"],
+    "Penetration Testing": ["Cybersecurity"],
+    "Vulnerability Assessment": ["Cybersecurity"],
+    "Burp Suite": ["Cybersecurity"],
+    "Metasploit": ["Cybersecurity"],
+    "Nmap": ["Cybersecurity"],
+    "Kali Linux": ["Cybersecurity"],
+    "SIEM": ["Cybersecurity"],
+    "OWASP": ["Cybersecurity"],
+    "TCP/IP": ["Computer Networking"],
+    "DHCP": ["Computer Networking"],
+    "Subnetting": ["Computer Networking"],
     "TensorFlow": [
       "Deep Learning"
     ],
