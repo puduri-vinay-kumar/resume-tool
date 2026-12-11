@@ -5,6 +5,7 @@ import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 import app
+import assessment_sheet
 import gemini_fallback
 import github_enricher
 import jd_ranker
@@ -12,7 +13,8 @@ from technology_matcher import TechnologyMatcher
 
 # The real app with downloads and GitHub replaced; records which steps ran.
 SCRIPT = '''
-import builtins, app, gemini_fallback, github_enricher
+import builtins, app, assessment_sheet, gemini_fallback, github_enricher
+assessment_sheet.settings = lambda secrets=None: None      # never read the real sheet
 builtins.EVENTS = []
 def download(url):
     builtins.EVENTS.append("resume")
@@ -54,8 +56,12 @@ class StepTests(unittest.TestCase):
     def setUp(self):
         # the script replaces these in the imported modules: put them back for the other tests
         for module, name in ((app, "download"), (app, "run_github"), (app, "_github_tokens"),
-                             (gemini_fallback, "from_environment"), (github_enricher, "total_rate_limit")):
+                             (gemini_fallback, "from_environment"), (github_enricher, "total_rate_limit"),
+                             (assessment_sheet, "settings")):
             self.addCleanup(setattr, module, name, getattr(module, name))
+
+    def test_the_placement_step_is_off_unless_ticked(self):
+        self.assertFalse(tick(open_app(), "Map placement data").value)
 
     def paste_resume(self, at):
         at.text_area(key="pasted").input("9876501234, https://example.com/r.txt").run()
@@ -105,6 +111,26 @@ class StepTests(unittest.TestCase):
         self.assertFalse(at.exception)
         ranking = next(d.value for d in at.dataframe if "must_have_matched" in d.value.columns)
         self.assertEqual(len(ranking), 2)
+
+
+class PlacementStepTests(unittest.TestCase):
+    SCRIPT = '''
+import app, assessment_sheet, pandas as pd, streamlit as st
+assessment_sheet.settings = lambda secrets=None: ("id", "key")
+assessment_sheet.load = lambda *a: {"9000000001": {"levels": {"Frontend": ("L4", "Strong Hire")}, "bucket": "Bucket - A"}}
+app.render_map_step(st, pd.DataFrame([{"phone": "9000000001"}, {"phone": "9000000002"}]))
+'''
+
+    def setUp(self):
+        for name in ("settings", "load"):
+            self.addCleanup(setattr, assessment_sheet, name, getattr(assessment_sheet, name))
+
+    def test_placement_data_is_added_without_ranking(self):
+        at = AppTest.from_string(self.SCRIPT, default_timeout=120).run()
+        self.assertEqual(list(at.exception), [])
+        table = at.dataframe[0].value
+        self.assertEqual(list(table["competency_levels"]), ["Frontend L4 (Strong Hire)", ""])
+        self.assertEqual(list(table["bucket"]), ["Bucket - A", ""])
 
 
 class GitHubInputTests(unittest.TestCase):

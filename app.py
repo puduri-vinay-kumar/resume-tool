@@ -48,6 +48,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pandas as pd
 import requests
+import assessment_sheet
 import candidate_ranker
 import experience_extractor
 import internal_projects
@@ -1489,7 +1490,7 @@ def render_github_input(st) -> list[Processed]:
     return github_items((str(a).strip(), str(b).strip()) for a, b in zip(frame[phone_col], frame[link_col]))
 
 
-def render_rank_step(st, current: pd.DataFrame | None) -> None:
+def render_rank_step(st, current: pd.DataFrame | None, with_placement: bool = False) -> None:
     """Ranking on its own: the results of the last run, or an uploaded results CSV."""
     st.subheader("Rank candidates")
     label = "Rank a saved results CSV instead (optional)" if current is not None else "Results CSV to rank"
@@ -1498,7 +1499,7 @@ def render_rank_step(st, current: pd.DataFrame | None) -> None:
         if current is None:
             st.info("Upload a results CSV, or tick 'Resume analysis' or 'GitHub analysis' and run it first.")
         else:
-            render_jd_ranking(st, current, "run")
+            render_jd_ranking(st, current, "run", with_placement)
         return
     try:
         previous = pd.read_csv(saved, dtype=str, keep_default_na=False)
@@ -1506,7 +1507,7 @@ def render_rank_step(st, current: pd.DataFrame | None) -> None:
         st.error(f"Could not read CSV: {e}")
         return
     if "tech_skills" in previous.columns or "github_tech_stack" in previous.columns:
-        render_jd_ranking(st, previous, "saved")
+        render_jd_ranking(st, previous, "saved", with_placement)
     else:
         st.error("This is not a results file from this tool. Upload the output CSV, not the input list.")
 
@@ -1895,7 +1896,90 @@ def render_candidate_ranking(st, df: pd.DataFrame, include_diag: bool, excel_pho
     return ranked
 
 
-def render_jd_ranking(st, df: pd.DataFrame, key: str) -> None:
+ASSESSMENT_REFRESH_SECONDS = 600        # the sheet changes daily; re-read it after this long, or on request
+
+
+def load_assessments(st, key: str) -> dict[str, dict] | None:
+    """``{phone: record}`` from the placement sheet, or None (with the reason on screen) when it cannot be read."""
+    config = assessment_sheet.settings(st.secrets)
+    if config is None:
+        st.warning("The placement sheet is not set up: ASSESSMENT_SHEET_ID and the service account key are needed "
+                   "(see the README).")
+        return None
+    reload = st.button("Reload sheet", key=f"{key}_reload", help="Use after the sheet has been updated.")
+    saved = st.session_state.get("assessments")
+    if reload or not saved or time.time() - saved[0] > ASSESSMENT_REFRESH_SECONDS:
+        try:
+            with st.spinner("Reading the placement sheet..."):
+                saved = (time.time(), assessment_sheet.load(*config))
+        except assessment_sheet.SheetError as exc:
+            st.warning(f"Placement data was not added: {exc}.")
+            return None
+        st.session_state["assessments"] = saved
+    return saved[1]
+
+
+def add_assessments(st, results: list[dict], skills: list[tuple[str, ...]], key: str) -> tuple[list[dict], list[str]]:
+    """``(results, table columns)`` of a ranking with the placement sheet's data added; unchanged if it cannot be
+    read."""
+    people = load_assessments(st, key)
+    if people is None:
+        return results, list(jd_ranker.RESULT_COLUMNS)
+    areas = assessment_sheet.areas_for(skills)
+    results = assessment_sheet.apply(results, people, areas)
+    found = sum(any(r[c] for c in assessment_sheet.COLUMNS) for r in results)
+    st.caption(f"**{found}** of {len(results)} candidates are in the placement sheet. " + (
+        f"Among those with the same number of must-have skills, a higher level in **{', '.join(areas)}** ranks first."
+        if areas else "None of these skills belongs to an assessed skill area, so levels do not change the order."))
+    columns = list(jd_ranker.RESULT_COLUMNS)
+    after = columns.index("must_have_matched") + 1
+    columns[after:after] = assessment_sheet.COLUMNS
+    return results, columns
+
+
+def render_map_step(st, current: pd.DataFrame | None) -> None:
+    """Placement data on its own: added to the results of the last run, or to any uploaded CSV with phone numbers."""
+    st.subheader("Map placement data")
+    label = "Use another CSV instead (optional)" if current is not None else "CSV with a phone column"
+    uploaded = st.file_uploader(label, type=["csv"], key="map_file")
+    frame = current
+    if uploaded is not None:
+        try:
+            frame = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
+        except Exception as e:
+            st.error(f"Could not read CSV: {e}")
+            return
+    if frame is None:
+        st.info("Upload a CSV with phone numbers, or run an analysis first.")
+        return
+    columns = list(frame.columns)
+    phone = "phone" if "phone" in columns else columns[guess_column(columns, ("phone", "mobile", "contact", "number"))]
+    if uploaded is not None and phone != "phone":
+        phone = st.selectbox("Phone column", columns, index=columns.index(phone), key="map_phone_column")
+    people = load_assessments(st, "map")
+    if people is None:
+        return
+    rows = [assessment_sheet.describe(people.get(assessment_sheet.phone_key(value), {})) for value in frame[phone]]
+    mapped = frame.drop(columns=[c for c in assessment_sheet.COLUMNS if c in frame.columns])
+    after = mapped.columns.get_loc(phone) + 1
+    for offset, column in enumerate(assessment_sheet.COLUMNS):
+        mapped.insert(after + offset, column, [r[column] for r in rows])
+    found = sum(any(r.values()) for r in rows)
+    st.write(f"**{found}** of {len(rows)} candidates are in the placement sheet.")
+    shown = [phone, *assessment_sheet.COLUMNS, *(c for c in ("resume_link",) if c in mapped.columns and c != phone)]
+    st.dataframe(mapped[shown].astype(str), hide_index=True)
+    st.download_button("Download with placement data (.csv)", table_csv_bytes(mapped, list(mapped.columns)),
+                       file_name="mapped.csv", mime="text/csv", key="map_csv")
+    try:
+        st.download_button("Download with placement data (.xlsx)",
+                           xlsx_export.dataframe_to_xlsx(sheet_cells.fit_frame(mapped, list(mapped.columns))),
+                           file_name="mapped.xlsx", key="map_xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    except ImportError:
+        pass
+
+
+def render_jd_ranking(st, df: pd.DataFrame, key: str, with_placement: bool = False) -> None:
     """Rank the candidates in ``df`` against skills typed in or picked from a job description."""
     matcher = TechnologyMatcher()
     jd_key, must_key, good_key = f"{key}_jd", f"{key}_must", f"{key}_good"
@@ -1942,11 +2026,14 @@ def render_jd_ranking(st, df: pd.DataFrame, key: str) -> None:
         return
     everything = sum(r["must_have_matched"] == f"{len(must)} of {len(must)}" for r in results)
     st.write(f"**{len(results)}** candidates ranked. **{everything}** have all {len(must)} must-have skills.")
+    columns = list(jd_ranker.RESULT_COLUMNS)
+    if with_placement:
+        results, columns = add_assessments(st, results, must + good, key)
     top_n = int(st.number_input("How many top candidates do you want? (top N)", 1, len(results),
                                 min(30, len(results)), key=f"{key}_wanted"))
-    ranked = pd.DataFrame(results[:top_n], columns=jd_ranker.RESULT_COLUMNS)
+    ranked = pd.DataFrame(results[:top_n], columns=columns)
     st.dataframe(ranked, hide_index=True)
-    st.download_button(f"Download top {top_n} (.csv)", table_csv_bytes(ranked, jd_ranker.RESULT_COLUMNS),
+    st.download_button(f"Download top {top_n} (.csv)", table_csv_bytes(ranked, columns),
                        file_name="jd_ranking.csv", mime="text/csv", key=f"{key}_csv")
     try:
         st.download_button(f"Download top {top_n} (.xlsx)", xlsx_export.dataframe_to_xlsx(ranked), file_name="jd_ranking.xlsx",
@@ -2055,11 +2142,13 @@ def render_gemini_review(st, df: pd.DataFrame, results: list[dict], job: str, ke
     failed = sum(str(c["gemini_reason"]).startswith("Review failed") for c in saved[1])
     if failed:
         st.warning(f"Gemini could not review {failed} candidate(s). Press the button again to retry.")
-    table = pd.DataFrame(shortlist(saved[1], wanted))[REVIEW_COLUMNS]
+    best = shortlist(saved[1], wanted)
+    columns = REVIEW_COLUMNS + [c for c in assessment_sheet.COLUMNS if c in best[0]]
+    table = pd.DataFrame(best)[columns]
     st.caption(f"Top {len(table)} by Gemini fit. A few points of difference is effectively a tie; 'rank' is the "
                "position from skill matching.")
     st.dataframe(table.astype(str), hide_index=True)
-    st.download_button("Download shortlist (.csv)", table_csv_bytes(table, REVIEW_COLUMNS),
+    st.download_button("Download shortlist (.csv)", table_csv_bytes(table, columns),
                        file_name="shortlist.csv", mime="text/csv", key=f"{key}_review_csv")
     try:
         st.download_button("Download shortlist (.xlsx)", xlsx_export.dataframe_to_xlsx(table), file_name="shortlist.xlsx",
@@ -2121,10 +2210,13 @@ def main() -> None:
     st.title("Resume Shortlisting")
     st.caption("Run any step on its own, or several together; they run in the order shown.")
     st.write("**What do you want to do?**")
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     do_resume = c1.checkbox("Resume analysis", value=True, key="do_resume")
     run_gh = c2.checkbox("GitHub analysis", value=True, key="do_github")
     do_rank = c3.checkbox("Rank candidates", value=False, key="do_rank")
+    do_map = c4.checkbox("Map placement data", value=False, key="do_map",
+                         help="Optional: adds competency levels, TR status, bucket and exam score from the placement "
+                              "sheet, matched by phone number. With 'Rank candidates', they appear in the ranking.")
 
     with st.sidebar:
         st.header("Options")
@@ -2440,7 +2532,10 @@ def main() -> None:
     if not items:
         if do_rank:
             st.divider()
-            render_rank_step(st, None)
+            render_rank_step(st, None, do_map)
+        elif do_map:
+            st.divider()
+            render_map_step(st, None)
         return
 
     df = to_dataframe(items, st.session_state.get("include_raw", False))
@@ -2475,7 +2570,9 @@ def main() -> None:
 
     st.divider()
     if do_rank:
-        render_rank_step(st, df)
+        render_rank_step(st, df, do_map)
+    elif do_map:
+        render_map_step(st, df)
 
     if st.checkbox("Show advanced ranking (P1 / P2 / P3)"):
         ranked = render_candidate_ranking(st, df, include_diag, excel_phone)

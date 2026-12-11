@@ -1,0 +1,49 @@
+RESUME TOOL - SETUP (Windows)
+
+FIRST TIME (about 10 minutes)
+
+1. Install Python 3.12 from https://www.python.org/downloads/
+   While installing, tick "Add python.exe to PATH". Skip this if you already have Python 3.10 or newer.
+
+2. Right-click ResumeTool.zip, choose "Extract All", and put the folder somewhere permanent
+   (for example Documents). Do not run it from inside the zip.
+
+3. Add your keys. If you were sent these files, copy them into the ResumeTool folder:
+       secrets.toml      (the keys)
+       sheet-key.json    (only for placement data)
+
+4. Double-click setup.bat and wait for "Setup finished".
+   If Windows shows "Windows protected your PC", click "More info", then "Run anyway".
+
+If you were not sent a secrets.toml file: after setup, open .streamlit\secrets.toml in Notepad and
+follow the instructions inside it.
+
+
+EVERY TIME
+
+Double-click "Resume Tool" on your desktop. It opens in your browser.
+Keep the black window open while you work. Close it to stop the tool.
+
+
+WHAT YOU CAN DO (tick any)
+
+- Resume analysis      paste "phone, resume link" lines or upload a CSV
+- GitHub analysis      checks the candidates' GitHub code
+- Rank candidates      paste a job description or type the skills, and choose how many you want
+- Map placement data   adds competency level, TR status, bucket and exam score by phone number
+
+
+WITHOUT KEYS
+
+Resume analysis and ranking still work. Without a Gemini key, projects are found less accurately and
+there is no Gemini shortlist. Without a GitHub token, GitHub analysis stops after a few candidates.
+
+
+PLEASE REMEMBER
+
+Resumes and results contain candidates' personal details. Do not share them, or your keys, outside the team.
+
+
+UPDATING
+
+When you get a new zip, extract it over the old folder and run setup.bat again. Your keys are kept.

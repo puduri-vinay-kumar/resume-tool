@@ -114,6 +114,15 @@ that used Gemini are listed in the `gemini_assist` column. `GEMINI_MODEL`
 (default `gemini-3.5-flash-lite`) and `GEMINI_MAX_CALLS` (spend cap, default
 500) tune it.
 
+**Placement sheet (optional).** Tick *Map placement data* to add each
+candidate's competency levels, technical round status, bucket and exam score, matched by phone number
+from the placement team's Google Sheet. Share the sheet (view only) with a
+Google service account, save its JSON key as `~/.resume-tool/sheet-key.json`
+(outside this folder) and set `ASSESSMENT_SHEET_ID` in the Streamlit secrets.
+It works on its own (on any CSV with phone numbers) or with ranking, where,
+among candidates with the same number of must-have skills, a higher level in the
+area the job needs ranks first. The app never changes the sheet.
+
 **Steps.** Tick any of *Resume analysis*, *GitHub analysis* and *Rank
 candidates*. GitHub can run on its own from pasted GitHub links or from a
 results CSV. Ranking asks for a job description or skills; whether GitHub is
