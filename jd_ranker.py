@@ -17,16 +17,26 @@ from typing import Iterable, Mapping
 
 from technology_matcher import TechnologyMatcher, normalize_surface
 
-__all__ = ["DEFAULT_WEIGHTS", "RESULT_COLUMNS", "candidate_profile", "parse_skills", "rank", "skills_from_jd"]
+__all__ = ["DEFAULT_WEIGHTS", "RESULT_COLUMNS", "ROLE_TYPES", "candidate_profile", "parse_skills", "rank", "skills_from_jd"]
 
 # evidence source -> output columns it is read from
 SOURCES = {
     "experience": ("tech_experience", "tech_internships"),
     "projects": ("tech_projects",),
     "github": ("github_tech_stack",),
+    "certifications": ("tech_certifications",),
     "listed": ("tech_skills", "tech_certifications", "tech_achievements", "technologies"),
 }
-DEFAULT_WEIGHTS = {"experience": 35, "projects": 35, "github": 20, "listed": 10}
+DEFAULT_WEIGHTS = {"experience": 35, "projects": 35, "github": 20, "certifications": 0, "listed": 10}
+_INFRA_WEIGHTS = {"experience": 30, "projects": 25, "github": 10, "certifications": 25, "listed": 10}
+# Role type -> how much each kind of evidence counts. Whether GitHub is used at all is the recruiter's choice.
+ROLE_TYPES = {
+    "Software / Data / AI-ML": DEFAULT_WEIGHTS,
+    "QA / Testing": {"experience": 40, "projects": 30, "github": 10, "certifications": 10, "listed": 10},
+    "Cybersecurity": _INFRA_WEIGHTS,
+    "Cloud (AWS / Azure / GCP)": _INFRA_WEIGHTS,
+    "Networking": _INFRA_WEIGHTS,
+}
 GOOD_TO_HAVE_SHARE = 10          # of the 100-point score, when good-to-have skills are given
 
 RESULT_COLUMNS = [
@@ -106,7 +116,7 @@ def _json(row: Mapping[str, object], column: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def candidate_profile(row: Mapping[str, object]) -> str:
+def candidate_profile(row: Mapping[str, object], include_github: bool = True) -> str:
     """Projects, experience and skills as text. Uses full descriptions when the row has them (a current run),
     otherwise the summaries kept in a downloaded results file. Phone, links and the resume header are left out."""
     parts = []
@@ -133,8 +143,11 @@ def candidate_profile(row: Mapping[str, object]) -> str:
         if text:
             parts.append(f"{label}:\n{text}")
     for label, column in (("SKILLS USED IN WORK EXPERIENCE", "tech_experience"), ("SKILLS USED IN PROJECTS", "tech_projects"),
-                          ("SKILLS LISTED", "tech_skills"), ("TECHNOLOGIES FOUND IN GITHUB CODE", "github_tech_stack"),
+                          ("SKILLS LISTED", "tech_skills"), ("SKILLS IN CERTIFICATIONS", "tech_certifications"),
+                          ("TECHNOLOGIES FOUND IN GITHUB CODE", "github_tech_stack"),
                           ("GITHUB PROJECT TYPES", "project_categories")):
+        if not include_github and column in ("github_tech_stack", "project_categories"):
+            continue
         if value := _cell(row, column):
             parts.append(f"{label}: {value}")
     return "\n\n".join(parts)
@@ -156,6 +169,8 @@ def rank(
         if str(row.get("status", "")) == "error":
             continue
         found = _found(row, matcher)
+        if not weights.get("github"):                  # GitHub was left out of this ranking
+            found["github"] = set()
         hits: dict[str, list[str]] = {s: [] for s in SOURCES}
         only_listed: list[str] = []
         missing: list[str] = []

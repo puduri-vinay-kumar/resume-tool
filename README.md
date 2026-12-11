@@ -114,11 +114,15 @@ that used Gemini are listed in the `gemini_assist` column. `GEMINI_MODEL`
 (default `gemini-3.5-flash-lite`) and `GEMINI_MAX_CALLS` (spend cap, default
 500) tune it.
 
-**Shortlist for a job.** After a run (or on the "Rank saved results" tab with a
-downloaded CSV), enter the must-have skills to rank every candidate for free.
-Optionally, say how many you want: Gemini (`GEMINI_REVIEW_MODEL`, default
-`gemini-3.8-flash`) reads about three times that many of the best matches and
-returns the top ones with reasons.
+**Steps.** Pick a role type, then tick any of *Resume analysis*, *GitHub
+analysis* and *Rank candidates*. GitHub can run on its own from pasted GitHub
+links or from a results CSV. The role type only changes how ranking weighs the
+evidence; whether GitHub is analysed and counted is your choice.
+
+**Shortlist for a job.** Enter the must-have skills to rank every candidate for
+free and see the top N. Optionally, Gemini (`GEMINI_REVIEW_MODEL`, default
+`gemini-3.8-flash`) reads your top N, or more of them if you choose, and returns
+the best N with reasons.
 
 **Shared cache (Postgres / Neon).** Set `TECH_CACHE_URL` (environment variable,
 `.env`, or Streamlit secrets) to a Postgres connection string and everyone using

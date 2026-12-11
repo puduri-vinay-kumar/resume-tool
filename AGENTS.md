@@ -19,12 +19,13 @@ directory.
 | Path | Role |
 | --- | --- |
 | `app.py` | Streamlit entry point and end-to-end resume batch pipeline. |
+| (steps) | In the app, resume analysis, GitHub analysis (also from pasted GitHub links or a results CSV) and ranking run together or on their own. Tested in `test_steps.py`. |
 | `section_detector.py` | Rule-based section headings and offset-aware results. |
 | `technology_matcher.py` | Dictionary-driven matching, ambiguity checks, and evidence spans. |
 | `project_extractor.py` | Project boundary detection and per-project technology attribution. |
 | `resume.py`, `pdf_parse.py` | Downloading and PDF/DOCX/text extraction helpers. |
 | `pdf_ocr.py` | Optional OCR (RapidOCR) for scanned PDFs with no text layer, and for PDFs whose text layer is nearly empty or full of invisible characters (`app._repair_pdf_text`, tested in `test_resume_repair.py`). Input-layer fallback only: matching, section detection and project extraction stay rule-based. Tested in `test_pdf_ocr.py`. |
-| `jd_ranker.py` | Ranks extracted candidates against must-have / good-to-have skills (typed or picked from a JD) using experience, project, GitHub and listed-skill evidence. The app can then have Gemini (`gemini-3.8-flash`, `GEMINI_REVIEW_MODEL`) read the best matches, 3x the wanted number by default, and keep the top N. Tested in `test_jd_ranker.py`. |
+| `jd_ranker.py` | Ranks extracted candidates against must-have / good-to-have skills (typed or picked from a JD) using experience, project, GitHub and listed-skill evidence. Shows the top N. `ROLE_TYPES` sets the evidence weights per role; the user chooses whether GitHub is analysed and counted. The app can then have Gemini (`gemini-3.8-flash`, `GEMINI_REVIEW_MODEL`) read the top N (or more, to find profiles ranked lower). Tested in `test_jd_ranker.py`. |
 | `gemini_fallback.py` | Optional Gemini (REST) project, job, internship and listed-skill extraction for every resume (one call), and reading of unreadable PDFs. Tested in `test_gemini_fallback.py` (no network). |
 | `run_batch_cli.py` | Chunked, resumable command-line batch runner (low memory; no Streamlit). |
 | `github_profile.py`, `github_enricher.py`, `analyzer.py` | GitHub-profile discovery and repository technology analysis. |
@@ -57,7 +58,7 @@ exports additionally use the packages listed in `requirements.txt`.
 Run the tests from the repository root:
 
 ```powershell
-python -m unittest test_section_detector test_project_extractor test_technology_inference test_candidate_ranker test_csv_export test_evidence_features test_github_api_scan test_repository_filter test_repository_analysis test_internal_projects test_github_profile test_resume_download test_sheet_cells test_network_retry test_resume_repair
+python -m unittest test_section_detector test_project_extractor test_technology_inference test_candidate_ranker test_csv_export test_evidence_features test_github_api_scan test_repository_filter test_repository_analysis test_internal_projects test_github_profile test_resume_download test_sheet_cells test_network_retry test_resume_repair test_steps
 python test_section_detector.py   # section-detector report with precision/recall and timing
 ```
 

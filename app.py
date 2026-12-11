@@ -1385,6 +1385,115 @@ class GitHubPipeline:
                     self.repo_progress = (0, 0)
 
 
+_GITHUB_URL_USER = re.compile(r"github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38})", re.IGNORECASE)
+
+
+def github_username(value: object) -> str:
+    """The account in a GitHub profile or repository URL; "" if there is none."""
+    match = _GITHUB_URL_USER.search(str(value or ""))
+    return match.group(1) if match else ""
+
+
+def github_items(entries: Iterable[tuple[str, str]]) -> list[Processed]:
+    """Candidates known only by ``(phone, GitHub link)``, ready for the GitHub analysis without a resume. A value
+    that is not a GitHub link stays in the output as an error row."""
+    items = []
+    for phone, link in entries:
+        user = github_username(link)
+        row: dict = {c: "" for c in ALL_COLUMNS}
+        row.update(phone=phone, status="ok" if user else "error")
+        if user:
+            row.update(github_profile=github_enricher.profile_url(user), github_group=GITHUB_WITH_LINK)
+        else:
+            row.update(error_stage="input", error=f"Not a GitHub link: {link[:100]}")
+        items.append(Processed(row, profiles=[user] if user else []))
+    return items
+
+
+def parse_github_lines(text: str) -> list[tuple[str, str]]:
+    """``(phone, GitHub link)`` from lines such as ``9876501234, github.com/name``; the phone is optional."""
+    entries = []
+    for line in text.splitlines():
+        cells = [c for c in re.split(r"[\s,;|]+", line.strip()) if c]
+        if not cells:
+            continue
+        link = next((c for c in cells if "github.com" in c.lower()), "")
+        phone = next((c for c in cells if c != link and _looks_like_phone(c)), "")
+        entries.append((phone, link or line.strip()))
+    return entries
+
+
+def items_from_results(frame: pd.DataFrame) -> list[Processed]:
+    """Candidates from a resume-analysis results file, so GitHub can be analysed without reading the resumes again.
+    Rows that could not be read stay as they are."""
+    items = []
+    for record in frame.to_dict("records"):
+        row: dict = {c: "" for c in ALL_COLUMNS}
+        row.update(record)
+        row["status"] = row["status"] or "ok"          # a download without diagnostic columns has no status
+        user = github_username(row["github_profile"])
+        names = [n for n in str(row.get("project_names", "")).split("; ") if n]
+        projects = {"projects": [{"project_name": n, "description": "", "technologies": [], "links": []} for n in names]}
+        items.append(Processed(row, project_result=projects, profiles=[user] if user else []))
+    return items
+
+
+def render_github_input(st) -> list[Processed]:
+    """Who to analyse when GitHub runs without resume analysis."""
+    previous = st.session_state.get("items")
+    options = (["Results of the last run"] if previous else []) + ["Paste GitHub links", "Upload CSV"]
+    choice = st.radio("Which candidates?", options, horizontal=True, key="github_source")
+    if choice == "Results of the last run":
+        return list(previous)
+    if choice == "Paste GitHub links":
+        pasted = st.text_area("One per line: phone, GitHub link", height=160, key="github_pasted",
+                              placeholder="9876501234, https://github.com/username")
+        return github_items(parse_github_lines(pasted))
+    uploaded = st.file_uploader("A resume analysis results CSV, or a CSV with phone and GitHub link columns",
+                                type=["csv"], key="github_csv")
+    if uploaded is None:
+        return []
+    try:
+        frame = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
+    except Exception as e:
+        st.error(f"Could not read CSV: {e}")
+        return []
+    if {"github_profile", "tech_skills"} <= set(frame.columns):
+        return items_from_results(frame)
+    if len(frame.columns) < 2:
+        st.error("The CSV needs a phone column and a GitHub link column.")
+        return []
+    cols = list(frame.columns)
+    left, right = st.columns(2)
+    phone_col = left.selectbox("Phone column", cols, index=guess_column(cols, ("phone", "mobile", "number")),
+                               key="github_phone_col")
+    link_col = right.selectbox("GitHub link column", cols, key="github_link_col",
+                               index=guess_column(cols, ("github", "link", "url"), exclude=phone_col))
+    return github_items((str(a).strip(), str(b).strip()) for a, b in zip(frame[phone_col], frame[link_col]))
+
+
+def render_rank_step(st, current: pd.DataFrame | None, role: str) -> None:
+    """Ranking on its own: the results of the last run, or an uploaded results CSV."""
+    st.subheader("Rank candidates")
+    label = "Rank a saved results CSV instead (optional)" if current is not None else "Results CSV to rank"
+    saved = st.file_uploader(label, type=["csv"], key="saved_results")
+    if saved is None:
+        if current is None:
+            st.info("Upload a results CSV, or tick 'Resume analysis' or 'GitHub analysis' and run it first.")
+        else:
+            render_jd_ranking(st, current, "run", role)
+        return
+    try:
+        previous = pd.read_csv(saved, dtype=str, keep_default_na=False)
+    except Exception as e:
+        st.error(f"Could not read CSV: {e}")
+        return
+    if "tech_skills" in previous.columns or "github_tech_stack" in previous.columns:
+        render_jd_ranking(st, previous, "saved", role)
+    else:
+        st.error("This is not a results file from this tool. Upload the output CSV, not the input list.")
+
+
 def finish_without_link(items: list[Processed]) -> None:
     """Give resumes that never entered the GitHub pipeline (no link) their ``no_github_profile`` result."""
     run_github([p for p in items if not p.profiles and p.github is None])
@@ -1769,7 +1878,7 @@ def render_candidate_ranking(st, df: pd.DataFrame, include_diag: bool, excel_pho
     return ranked
 
 
-def render_jd_ranking(st, df: pd.DataFrame, key: str) -> None:
+def render_jd_ranking(st, df: pd.DataFrame, key: str, role: str = "Software / Data / AI-ML") -> None:
     """Rank the candidates in ``df`` against skills typed in or picked from a job description."""
     matcher = TechnologyMatcher()
     jd_key, must_key, good_key = f"{key}_jd", f"{key}_must", f"{key}_good"
@@ -1785,15 +1894,22 @@ def render_jd_ranking(st, df: pd.DataFrame, key: str) -> None:
                              placeholder="Python, Django or FastAPI, SQL",
                              help="Separate skills with commas. Write 'Django or FastAPI' when either one is fine.")
     good_text = st.text_area("Good-to-have skills", key=good_key, height=70, placeholder="Docker, AWS")
+    defaults = jd_ranker.ROLE_TYPES[role]
+    use_github = st.checkbox("Count GitHub in ranking", value=True, key=f"{key}_use_github",
+                             help="Untick to rank on the resume only, for example for roles where code does not matter.")
     with st.expander("How the score works"):
         st.write("Candidates with more must-have skills come first. Among those, the score is higher when a skill "
-                 "is shown in more places. Change how much each place counts:")
+                 f"is shown in more places. These are the settings for **{role}**; set a place to 0 to ignore it:")
         labels = {"experience": "Work experience / internship", "projects": "Projects", "github": "GitHub code",
-                  "listed": "Mentioned on resume"}
+                  "certifications": "Certifications", "listed": "Mentioned on resume"}
         weights = {
-            source: column.number_input(labels[source], 0, 100, jd_ranker.DEFAULT_WEIGHTS[source], key=f"{key}_{source}")
+            # the key includes the role, so changing the role shows its own settings
+            source: column.number_input(labels[source], 0, 100, defaults[source], key=f"{key}_{source}_{role}",
+                                        disabled=source == "github" and not use_github)
             for source, column in zip(labels, st.columns(len(labels)))
         }
+    if not use_github:
+        weights["github"] = 0
     must, unknown_must = jd_ranker.parse_skills(must_text, matcher)
     good, unknown_good = jd_ranker.parse_skills(good_text, matcher)
     if unknown := unknown_must + unknown_good:
@@ -1809,25 +1925,27 @@ def render_jd_ranking(st, df: pd.DataFrame, key: str) -> None:
     if not results:
         st.info("There are no readable resumes to rank.")
         return
-    ranked = pd.DataFrame(results, columns=jd_ranker.RESULT_COLUMNS)
     everything = sum(r["must_have_matched"] == f"{len(must)} of {len(must)}" for r in results)
-    st.write(f"**{len(ranked)}** candidates ranked. **{everything}** have all {len(must)} must-have skills.")
+    st.write(f"**{len(results)}** candidates ranked. **{everything}** have all {len(must)} must-have skills.")
+    top_n = int(st.number_input("How many top candidates do you want? (top N)", 1, len(results),
+                                min(30, len(results)), key=f"{key}_wanted"))
+    ranked = pd.DataFrame(results[:top_n], columns=jd_ranker.RESULT_COLUMNS)
     st.dataframe(ranked, hide_index=True)
-    st.download_button("Download ranking (.csv)", table_csv_bytes(ranked, jd_ranker.RESULT_COLUMNS),
+    st.download_button(f"Download top {top_n} (.csv)", table_csv_bytes(ranked, jd_ranker.RESULT_COLUMNS),
                        file_name="jd_ranking.csv", mime="text/csv", key=f"{key}_csv")
     try:
-        st.download_button("Download ranking (.xlsx)", xlsx_export.dataframe_to_xlsx(ranked), file_name="jd_ranking.xlsx",
+        st.download_button(f"Download top {top_n} (.xlsx)", xlsx_export.dataframe_to_xlsx(ranked), file_name="jd_ranking.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=f"{key}_xlsx")
     except ImportError:
         pass
     job = st.session_state.get(jd_key, "").strip() or (
         f"Must-have skills: {must_text}\nGood-to-have skills: {good_text}")
-    render_gemini_review(st, df, results, job, key)
+    render_gemini_review(st, df, results, job, key, top_n, include_github=bool(weights["github"]))
 
 
 REVIEW_COLUMNS = ["final_rank", "phone", "gemini_fit", "gemini_reason", "gemini_strengths", "gemini_gaps",
                   "must_have_matched", "score", "rank", "missing_skills", "resume_link", "github_profile"]
-REVIEW_POOL_FACTOR = 3        # Gemini reads this many times the wanted number, so a strong profile ranked lower is found
+REVIEW_POOL_FACTOR = 3        # suggested pool, as a multiple of N, for finding strong profiles that were ranked lower
 MAX_REVIEWS = 500
 
 
@@ -1844,18 +1962,23 @@ def shortlist(reviewed: list[dict], wanted: int) -> list[dict]:
     return [{**c, "final_rank": position} for position, c in enumerate(best, 1)]
 
 
+def _candidate_key(row: Mapping) -> tuple[str, str, str]:
+    return tuple(str(row.get(c, "")) for c in ("phone", "resume_link", "github_profile"))
+
+
 def review_with_gemini(client, candidates: list[dict], rows: list[Mapping], job: str,
-                       progress_cb: Callable[[int, int], None] | None = None) -> list[dict]:
+                       progress_cb: Callable[[int, int], None] | None = None,
+                       include_github: bool = True) -> list[dict]:
     """``candidates`` (ranking results) with Gemini's fit score, reason, strengths and gaps; order unchanged.
 
     A failed call leaves that candidate's fit empty and puts the error in ``gemini_reason``.
     """
-    by_key = {(str(r.get("phone", "")), str(r.get("resume_link", ""))): r for r in rows}
+    by_key = {_candidate_key(r): r for r in rows}
     out = [dict(c, gemini_fit="", gemini_reason="", gemini_strengths="", gemini_gaps="") for c in candidates]
 
     def one(candidate: dict) -> None:
-        row = by_key.get((str(candidate["phone"]), str(candidate["resume_link"])), {})
-        profile = jd_ranker.candidate_profile(row)
+        row = by_key.get(_candidate_key(candidate), {})
+        profile = jd_ranker.candidate_profile(row, include_github)
         if not profile:
             candidate["gemini_reason"] = "Not reviewed: no projects, experience or skills to read"
             return
@@ -1875,24 +1998,23 @@ def review_with_gemini(client, candidates: list[dict], rows: list[Mapping], job:
     return out
 
 
-def render_gemini_review(st, df: pd.DataFrame, results: list[dict], job: str, key: str) -> None:
-    """Optional button: Gemini reads the best skill matches against the job and picks the top N. Nothing is sent until
-    it is pressed."""
+def render_gemini_review(st, df: pd.DataFrame, results: list[dict], job: str, key: str, wanted: int,
+                         include_github: bool = True) -> None:
+    """Optional button: Gemini reads the best skill matches against the job and orders the top ``wanted``. Nothing is
+    sent until it is pressed."""
     st.divider()
     st.markdown("**Shortlist with Gemini (optional)**")
     client = gemini_fallback.review_client(st.secrets)
     if client is None:
         st.caption("Set GEMINI_API_KEY (environment or Streamlit secrets) to enable the review.")
         return
-    left, right = st.columns(2)
-    wanted = int(left.number_input("How many candidates do you want? (top N)", 1, min(MAX_REVIEWS, len(results)),
-                                   min(30, len(results)), key=f"{key}_wanted"))
     most = min(MAX_REVIEWS, len(results))
-    # the key includes N so that the suggested pool follows it
-    count = int(right.number_input("How many should Gemini read to pick them?", wanted, most,
-                                   min(most, wanted * REVIEW_POOL_FACTOR), key=f"{key}_review_count_{wanted}",
-                                   help="The best skill matches are read. Reading more than you need catches good "
-                                        "profiles that skill matching placed lower."))
+    wanted = min(wanted, most)
+    # Reading exactly N is the cheapest; the key includes N so the number follows it.
+    count = int(st.number_input("How many should Gemini read?", wanted, most, wanted, key=f"{key}_review_count_{wanted}",
+                                help=f"Reading only your top {wanted} costs the least. Reading more, such as "
+                                     f"{min(most, wanted * REVIEW_POOL_FACTOR)}, can find good profiles that skill "
+                                     "matching placed lower."))
     top = results[:count]
     complete = results[0]["must_have_matched"].split(" of ")[-1]
     left_out = sum(r["must_have_matched"] == f"{complete} of {complete}" for r in results[count:])
@@ -1903,12 +2025,13 @@ def render_gemini_review(st, df: pd.DataFrame, results: list[dict], job: str, ke
                f"${count * 0.0025:.2f} (about double from 2027). It gets the job description and their projects, "
                "experience and skills, without phone numbers or emails. It is a second opinion: check it before deciding.")
     # a saved review is shown only while the job and the reviewed candidates are the same
-    signature = hashlib.sha256(json.dumps([job, [r["resume_link"] for r in top]]).encode()).hexdigest()
+    signature = hashlib.sha256(json.dumps([job, include_github, [_candidate_key(r) for r in top]]).encode()).hexdigest()
     state_key = f"{key}_review"
-    if st.button(f"Get top {wanted}", key=f"{key}_review_button"):
+    if st.button(f"Get top {wanted} with Gemini", key=f"{key}_review_button"):
         bar = st.progress(0.0, text="Reviewing...")
         reviewed = review_with_gemini(client, top, df.to_dict("records"), job,
-                                      lambda done, total: bar.progress(done / total, text=f"{done}/{total} reviewed"))
+                                      lambda done, total: bar.progress(done / total, text=f"{done}/{total} reviewed"),
+                                      include_github)
         bar.empty()
         st.session_state[state_key] = (signature, reviewed)
     saved = st.session_state.get(state_key)
@@ -1981,10 +2104,14 @@ def main() -> None:
 
     st.set_page_config(page_title="Resume Extractor Tester", layout="wide")
     st.title("Resume Shortlisting")
-    st.caption(
-        "Phone + resume link -> download -> extract text -> section_detector -> technology_matcher -> output.csv. "
-        "Supports PDF, DOCX and TXT (scanned PDFs are read with OCR when it is installed)."
-    )
+    st.caption("Run any step on its own, or several together; they run in the order shown.")
+    role = st.selectbox("Role type", list(jd_ranker.ROLE_TYPES), key="role_type",
+                        help="Sets what ranking gives weight to. For example, certifications count more for Cloud roles.")
+    st.write("**What do you want to do?**")
+    c1, c2, c3 = st.columns(3)
+    do_resume = c1.checkbox("Resume analysis", value=True, key="do_resume")
+    run_gh = c2.checkbox("GitHub analysis", value=True, key="do_github")
+    do_rank = c3.checkbox("Rank candidates", value=False, key="do_rank")
 
     with st.sidebar:
         st.header("Options")
@@ -2013,10 +2140,6 @@ def main() -> None:
                  "To keep them permanently, add them to dictionaries/technologies_master.json.",
         )
         st.subheader("GitHub")
-        run_gh = st.checkbox(
-            "Analyse GitHub repositories", value=True,
-            help="Adds repos_count, github_tech_stack and project_categories. The profile column is filled either way.",
-        )
         scan_method = st.selectbox(
             "Repository scan method", ("api", "clone"),
             format_func={"api": "GitHub API (token)", "clone": "Git clone"}.__getitem__,
@@ -2091,71 +2214,64 @@ def main() -> None:
         st.caption("Detector, matcher and extractor are rebuilt on every run, so edits to the modules "
                    "or the dictionary JSON files are picked up.")
 
-    tab_paste, tab_csv, tab_rank = st.tabs(["Paste list", "Upload CSV", "Rank saved results"])
-    paste_entries: list[tuple[str, str]] = []
-    csv_entries: list[tuple[str, str]] = []
+    entries: list[tuple[str, str]] = []
+    only_github: list[Processed] = []
+    if do_resume:
+        tab_paste, tab_csv = st.tabs(["Paste list", "Upload CSV"])
+        paste_entries: list[tuple[str, str]] = []
+        csv_entries: list[tuple[str, str]] = []
 
-    with tab_rank:
-        st.caption("Rank candidates from a results CSV you downloaded earlier, without analysing them again.")
-        saved = st.file_uploader("Results CSV", type=["csv"], key="saved_results")
-        if saved is not None:
-            try:
-                previous = pd.read_csv(saved, dtype=str, keep_default_na=False)
-            except Exception as e:
-                st.error(f"Could not read CSV: {e}")
-            else:
-                if {"tech_skills", "tech_projects"} <= set(previous.columns):
-                    render_jd_ranking(st, previous, "saved")
-                else:
-                    st.error("This is not a results file from this tool. Upload the output CSV, not the input list.")
+        with tab_paste:
+            pasted = st.text_area(
+                "One per line: phone, link",
+                height=160,
+                placeholder="+91 98765 43210, https://example.com/resume1.pdf\n9876501234 https://drive.google.com/file/d/XXXX/view",
+                key="pasted",
+            )
+            if pasted.strip():
+                paste_entries = parse_pasted(pasted)
 
-    with tab_paste:
-        pasted = st.text_area(
-            "One per line: phone, link",
-            height=160,
-            placeholder="+91 98765 43210, https://example.com/resume1.pdf\n9876501234 https://drive.google.com/file/d/XXXX/view",
-            key="pasted",
+        with tab_csv:
+            uploaded = st.file_uploader("CSV with a phone column and a resume-link column", type=["csv"])
+            if uploaded is not None:
+                try:
+                    src = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
+                except Exception as e:
+                    st.error(f"Could not read CSV: {e}")
+                    src = None
+                if src is not None and len(src.columns) >= 2:
+                    cols = list(src.columns)
+                    c1, c2 = st.columns(2)
+                    p_idx = guess_column(cols, ("phone", "mobile", "cell", "whatsapp", "contact", "number"))
+                    phone_col = c1.selectbox("Phone column", cols, index=p_idx)
+                    l_idx = guess_column(cols, ("resume", "cv", "link", "url", "drive"), exclude=phone_col)
+                    link_col = c2.selectbox("Resume link column", cols, index=l_idx)
+                    csv_entries = [
+                        (str(a).strip(), str(b).strip())
+                        for a, b in zip(src[phone_col], src[link_col])
+                    ]
+                    st.caption(f"{len(csv_entries)} rows loaded")
+                elif src is not None:
+                    st.error("CSV needs at least two columns (phone, resume link).")
+
+        st.divider()
+        # Streamlit cannot tell which tab is open, so use the first tab with input.
+        source, entries = next(
+            ((name, e) for name, e in (
+                ("Upload CSV", csv_entries), ("Paste list", paste_entries),
+            ) if e),
+            ("", []),
         )
-        if pasted.strip():
-            paste_entries = parse_pasted(pasted)
+        st.write(f"**{len(entries)}** resume(s) queued" + (f" (from the *{source}* tab)" if source else ""))
 
-    with tab_csv:
-        uploaded = st.file_uploader("CSV with a phone column and a resume-link column", type=["csv"])
-        if uploaded is not None:
-            try:
-                src = pd.read_csv(uploaded, dtype=str, keep_default_na=False)
-            except Exception as e:
-                st.error(f"Could not read CSV: {e}")
-                src = None
-            if src is not None and len(src.columns) >= 2:
-                cols = list(src.columns)
-                c1, c2 = st.columns(2)
-                p_idx = guess_column(cols, ("phone", "mobile", "cell", "whatsapp", "contact", "number"))
-                phone_col = c1.selectbox("Phone column", cols, index=p_idx)
-                l_idx = guess_column(cols, ("resume", "cv", "link", "url", "drive"), exclude=phone_col)
-                link_col = c2.selectbox("Resume link column", cols, index=l_idx)
-                csv_entries = [
-                    (str(a).strip(), str(b).strip())
-                    for a, b in zip(src[phone_col], src[link_col])
-                ]
-                st.caption(f"{len(csv_entries)} rows loaded")
-            elif src is not None:
-                st.error("CSV needs at least two columns (phone, resume link).")
+    elif run_gh:
+        only_github = render_github_input(st)
+        st.write(f"**{len(only_github)}** candidate(s) queued for GitHub analysis")
 
-    st.divider()
-    # Streamlit cannot tell which tab is open, so use the first tab with input.
-    source, entries = next(
-        ((name, e) for name, e in (
-            ("Upload CSV", csv_entries), ("Paste list", paste_entries),
-        ) if e),
-        ("", []),
-    )
-    st.write(f"**{len(entries)}** resume(s) queued" + (f" (from the *{source}* tab)" if source else ""))
-
-    if st.button("Run", type="primary", disabled=not entries):
+    if (do_resume or run_gh) and st.button("Run", type="primary", disabled=not (entries or only_github)):
         detector = SectionDetector()
         matcher, extractor, shared = None, None, None
-        if run_tech or run_projects:
+        if do_resume and (run_tech or run_projects):
             try:
                 shared = TechnologyMatcher(engine=engine, extra_technologies=parse_extra_technologies(extra_text))
             except (EngineUnavailable, DictionaryError) as e:
@@ -2215,28 +2331,35 @@ def main() -> None:
                 ))
 
         step = "Step 1 of 2: " if pipeline is not None else ""
+        github_step = "Step 2 of 2: " if do_resume else ""
 
         def show_progress(done: int, total: int) -> None:    # main thread only: Streamlit is not thread-safe
             bar.progress(done / total, text=f"{step}{done}/{total} resumes read")
 
         status = st.empty()
+        gemini_counts: dict[str, int] = {}
         try:
-            items = run_batch(
-                entries, detector, workers,
-                progress_cb=show_progress,
-                matcher=matcher,
-                extractor=extractor,
-                blocked_accounts=parse_blocked_accounts(blocked_text),
-                gemini=gemini_client if use_gemini else None,
-            )
-            # Gemini calls lost to a network drop are made again before moving on.
-            gemini_counts = retry_network_failures(
-                items,
-                gemini=gemini_client if use_gemini else None,
-                matcher=extractor.matcher if extractor is not None else None,
-                on_status=status.caption,
-            )
-            status.empty()
+            if do_resume:
+                items = run_batch(
+                    entries, detector, workers,
+                    progress_cb=show_progress,
+                    matcher=matcher,
+                    extractor=extractor,
+                    blocked_accounts=parse_blocked_accounts(blocked_text),
+                    gemini=gemini_client if use_gemini else None,
+                )
+                # Gemini calls lost to a network drop are made again before moving on.
+                gemini_counts = retry_network_failures(
+                    items,
+                    gemini=gemini_client if use_gemini else None,
+                    matcher=extractor.matcher if extractor is not None else None,
+                    on_status=status.caption,
+                )
+                status.empty()
+            else:
+                items = only_github
+                for item in items:
+                    item.github = None                 # a result from an earlier run is replaced
             if pipeline is not None:
                 for item in items:
                     pipeline.add(item)
@@ -2250,11 +2373,11 @@ def main() -> None:
             mark_github_skipped(items, skip_reason)
         elif pipeline is not None:
             if pipeline.submitted:
-                gbar = st.progress(0.0, text="Step 2 of 2: starting the GitHub analysis...")
+                gbar = st.progress(0.0, text=f"{github_step}starting the GitHub analysis...")
 
                 def tick(pipe: GitHubPipeline) -> None:
                     done, total = pipe.repo_progress
-                    gbar.progress(done / total if total else 0.0, text=f"Step 2 of 2: {pipe.status_text()}")
+                    gbar.progress(done / total if total else 0.0, text=f"{github_step}{pipe.status_text()}")
 
                 pipeline.wait(tick)
                 gbar.empty()
@@ -2302,6 +2425,9 @@ def main() -> None:
 
     items = st.session_state.get("items")
     if not items:
+        if do_rank:
+            st.divider()
+            render_rank_step(st, None, role)
         return
 
     df = to_dataframe(items, st.session_state.get("include_raw", False))
@@ -2335,8 +2461,8 @@ def main() -> None:
                    "Shared repositories are scanned once. Deferred repositories are awaiting analysis.")
 
     st.divider()
-    if st.checkbox("Rank candidates for a job (optional)"):
-        render_jd_ranking(st, df, "run")
+    if do_rank:
+        render_rank_step(st, df, role)
 
     if st.checkbox("Show advanced ranking (P1 / P2 / P3)"):
         ranked = render_candidate_ranking(st, df, include_diag, excel_phone)
