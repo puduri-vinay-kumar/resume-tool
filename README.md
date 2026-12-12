@@ -14,7 +14,7 @@ Tick any of these; each works on its own or together.
 | **Resume analysis** | Skills, projects (with categories such as `MERN (2); AI/ML (1)`), jobs and internships, from a list of `phone, resume link` |
 | **GitHub analysis** | Technologies and project types found in the candidate's code; also runs from pasted GitHub links or a results CSV |
 | **Rank candidates** | Top N for a job description or a list of skills, with an optional Gemini shortlist |
-| **Map placement data** | Competency level, TR status, bucket and exam score, matched by phone number |
+| **Map placement data** | Competency level, TR status, bucket and coding exam score, matched by phone number |
 
 Results download as CSV, XLSX or JSON.
 
@@ -98,7 +98,7 @@ free and see the top N. Optionally, Gemini (`GEMINI_REVIEW_MODEL`, default
 the best N with reasons.
 
 **Placement sheet (optional).** Tick *Map placement data* to add each
-candidate's competency levels, technical round status, bucket and exam score, matched by phone number
+candidate's competency levels, technical round status, bucket and coding exam score, matched by phone number
 from the placement team's Google Sheet. Share the sheet (view only) with a
 Google service account, save its JSON key as `~/.resume-tool/sheet-key.json`
 (outside this folder) and set `ASSESSMENT_SHEET_ID` in the Streamlit secrets.

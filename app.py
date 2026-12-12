@@ -2260,7 +2260,7 @@ def main() -> None:
     run_gh = c2.checkbox("GitHub analysis", value=True, key="do_github")
     do_rank = c3.checkbox("Rank candidates", value=False, key="do_rank")
     do_map = c4.checkbox("Map placement data", value=False, key="do_map",
-                         help="Optional: adds competency levels, TR status, bucket and exam score from the placement "
+                         help="Optional: adds competency levels, TR status, bucket and coding exam score from the placement "
                               "sheet, matched by phone number. With 'Rank candidates', they appear in the ranking.")
 
     with st.sidebar:

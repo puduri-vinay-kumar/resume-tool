@@ -4,7 +4,7 @@ Candidates are matched by the last 10 digits of their phone number. Three tabs a
 
 * ``Competency Pool Main``: for each skill area, the level (L1-L4, L4 highest) and the verdict.
 * ``Main``: technical round (TR1 / TR2) status.
-* ``Offline Attended - Old Process``: bucket and overall exam score.
+* ``Offline Attended - Old Process``: bucket and coding exam score.
 
 The sheet is only ever read. It is signed into with a Google service account that the sheet is shared with:
 ``ASSESSMENT_SHEET_ID`` (environment or Streamlit secrets) names the sheet, and ``ASSESSMENT_KEY_FILE`` the account's
@@ -27,7 +27,7 @@ __all__ = ["COLUMNS", "SheetError", "apply", "areas_for", "describe", "load", "p
 COMPETENCY_TAB = "Competency Pool Main"
 MAIN_TAB = "Main"
 OLD_TAB = "Offline Attended - Old Process"
-COLUMNS = ["competency_levels", "tr_status", "bucket", "exam_score"]
+COLUMNS = ["competency_levels", "tr_status", "bucket", "coding_score"]
 DEFAULT_KEY_FILE = Path.home() / ".resume-tool" / "sheet-key.json"
 _SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -172,7 +172,7 @@ def parse(competency: list[list], main: list[list], old: list[list]) -> dict[str
 
     phone_at = _column(old, OLD_TAB, "mobile")
     bucket_at = _column(old, OLD_TAB, "bucket")
-    score_at = _column(old, OLD_TAB, "overall", "score")
+    score_at = _column(old, OLD_TAB, "coding", "score")
     for row in old[1:]:
         if not (phone := phone_key(_cell(row, phone_at))):
             continue
@@ -199,7 +199,7 @@ def describe(record: Mapping) -> dict[str, str]:
             for area, (level, verdict) in record.get("levels", {}).items()),
         "tr_status": ", ".join(f"{name} {status}" for name, status in sorted(record.get("tr", {}).items())),
         "bucket": record.get("bucket", ""),
-        "exam_score": record.get("score", ""),
+        "coding_score": record.get("score", ""),
     }
 
 

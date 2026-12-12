@@ -30,7 +30,7 @@ WHAT YOU CAN DO (tick any)
 - Resume analysis      paste "phone, resume link" lines or upload a CSV
 - GitHub analysis      checks the candidates' GitHub code
 - Rank candidates      paste a job description or type the skills, and choose how many you want
-- Map placement data   adds competency level, TR status, bucket and exam score by phone number
+- Map placement data   adds competency level, TR status, bucket and coding exam score by phone number
 
 
 WITHOUT KEYS

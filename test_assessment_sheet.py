@@ -18,9 +18,9 @@ MAIN = [
     ["u2", "9000000002", "Cleared", "Not cleared"],
 ]
 OLD = [
-    ["User ID", "Mobile Number", "Bucket", "overall_candidate_score"],
-    ["u4", "9000000004", "Bucket - B", "55.5"],
-    ["u1", "9000000001", "Bucket - A", "#N/A"],
+    ["User ID", "Mobile Number", "Bucket", "overall_candidate_score", "Coding Exam user score"],
+    ["u4", "9000000004", "Bucket - B", "55.5", "7"],
+    ["u1", "9000000001", "Bucket - A", "91.2", "#N/A"],
 ]
 
 
@@ -37,6 +37,9 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(record["levels"], {"DSA": ("L4", "Strong Hire"), "Frontend": ("L2", "Low Hire")})
         self.assertEqual(record["tr"], {"TR1": "Cleared"})                  # "-" means no result
         self.assertEqual((record["bucket"], record["score"]), ("Bucket - A", ""))
+
+    def test_the_score_is_the_coding_exam_one_not_the_overall_one(self):
+        self.assertEqual(self.people["9000000004"]["score"], "7")
 
     def test_the_subheading_row_and_blank_areas_are_not_results(self):
         self.assertEqual(list(self.people["9000000002"]["levels"]), ["Frontend"])
