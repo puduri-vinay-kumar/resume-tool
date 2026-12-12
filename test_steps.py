@@ -1,5 +1,6 @@
 """Running resume analysis, GitHub analysis and ranking independently (no network)."""
 import unittest
+from types import SimpleNamespace
 
 import pandas as pd
 from streamlit.testing.v1 import AppTest
@@ -131,6 +132,17 @@ app.render_map_step(st, pd.DataFrame([{"phone": "9000000001"}, {"phone": "900000
         table = at.dataframe[0].value
         self.assertEqual(list(table["competency_levels"]), ["Frontend L4 (Strong Hire)", ""])
         self.assertEqual(list(table["bucket"]), ["Bucket - A", ""])
+
+
+class ResumeCategoryTests(unittest.TestCase):
+    def test_projects_are_categorised_and_counted(self):
+        projects = [SimpleNamespace(technologies=t) for t in (
+            ["MongoDB", "React", "Node.js"], ["MongoDB", "React", "Node.js", "LLM"],
+            ["Python", "Machine Learning", "Pandas"], ["Java"])]
+        self.assertEqual(app.count_resume_categories(projects),
+                         "MERN (2); AI/ML (1); GenAI / LLM (1); Other (1)")
+        self.assertEqual(app.count_resume_categories([]), "")
+        self.assertEqual(app.resume_categories(["Power BI"]), ["Data Analysis"])
 
 
 class GitHubInputTests(unittest.TestCase):

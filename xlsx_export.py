@@ -33,6 +33,7 @@ __all__ = ["COLUMN_WIDTHS", "dataframe_to_xlsx"]
 
 COLUMN_WIDTHS: dict[str, int] = {
     "phone": 16, "resume_link": 38, "num_projects": 13, "project_names": 42,
+    "resume_project_categories": 34,
     "num_experience": 15, "experience_summary": 55, "num_internships": 16, "internship_summary": 55,
     "tech_skills": 45, "tech_projects": 45, "tech_experience": 40, "tech_internships": 32,
     "tech_certifications": 32, "tech_achievements": 32,

@@ -123,6 +123,10 @@ It works on its own (on any CSV with phone numbers) or with ranking, where,
 among candidates with the same number of must-have skills, a higher level in the
 area the job needs ranks first. The app never changes the sheet.
 
+**Project categories.** Resume analysis fills `resume_project_categories`, for
+example `MERN (2); AI/ML (1); GenAI / LLM (1)`, from the skills each project
+names (not its title). A project can count in more than one category.
+
 **Steps.** Tick any of *Resume analysis*, *GitHub analysis* and *Rank
 candidates*. GitHub can run on its own from pasted GitHub links or from a
 results CSV. Ranking asks for a job description or skills; whether GitHub is

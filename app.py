@@ -39,6 +39,7 @@ import zipfile
 import threading
 import contextlib
 import random
+from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
@@ -48,6 +49,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pandas as pd
 import requests
+import analyzer
 import assessment_sheet
 import candidate_ranker
 import experience_extractor
@@ -127,7 +129,7 @@ SECTION_KEYS = [
 BASE_COLUMNS = [
     "phone", "resume_link", "status", "error_stage", "error", "file_type",
     "text_chars", "num_sections", "sections_found",
-    "num_technologies", "technologies", "num_projects", "project_names", "projects_needs_review", "warnings",
+    "num_technologies", "technologies", "num_projects", "project_names", "resume_project_categories", "projects_needs_review", "warnings",
 ]
 # Technologies per section; "preamble" = text before the first heading,
 # "other" = headings we recognise but do not export (Hobbies, Languages, ...).
@@ -159,7 +161,8 @@ ALL_COLUMNS = (BASE_COLUMNS + SECTION_KEYS + TECH_COLUMNS + PROJECT_COLUMNS + GI
 
 # The columns of the downloadable output.csv, in this order.
 OUTPUT_COLUMNS = [
-    "phone", "resume_link", "num_projects", "project_names", "num_experience", "experience_summary",
+    "phone", "resume_link", "num_projects", "project_names", "resume_project_categories",
+    "num_experience", "experience_summary",
     "num_internships", "internship_summary",
     "tech_skills", "tech_projects", "tech_experience", "tech_internships",
     "tech_certifications", "tech_achievements",
@@ -760,10 +763,46 @@ def summarize_projects(pr: ProjectExtractionResult) -> str:
     return " || ".join(parts)
 
 
+# Skills a resume names by concept, where repository analysis looks for the library instead.
+_GENAI_SKILLS = {"LLM", "Generative AI", "Gemini", "OpenAI API", "GPT", "ChatGPT", "Claude", "Llama", "Mistral",
+                 "DeepSeek", "Qwen", "Prompt Engineering", "Azure OpenAI", "Amazon Bedrock"}
+_CONCEPT_CATEGORIES = (({"RAG"}, "RAG"), ({"AI Agents", "Multi-Agent Systems"}, "Agentic AI"),
+                       ({"Machine Learning", "Deep Learning"}, "AI/ML"), ({"NLP"}, "NLP"),
+                       ({"Computer Vision"}, "Computer Vision"), ({"MERN Stack"}, "MERN"), ({"MEAN Stack"}, "MEAN"),
+                       (_GENAI_SKILLS, "GenAI / LLM"))
+
+
+_REPORTING_SKILLS = {"Power BI", "Tableau", "Looker", "Microsoft Excel", "Data Visualization"}
+
+
+def resume_categories(technologies: list[str]) -> list[str]:
+    """Categories of one resume project: the GitHub ``project_categories`` rules applied to the skills it names, with
+    Machine Learning and Deep Learning counted together as AI/ML."""
+    t = set(technologies)
+    if "Node.js" in t:                          # resumes often leave Express out of "MongoDB, React, Node.js"
+        t.add("Express.js")
+    found = {"AI/ML" if c in ("Machine Learning", "Deep Learning") else c for c in analyzer.categorize(sorted(t))}
+    concepts = {name for skills, name in _CONCEPT_CATEGORIES if t & skills}
+    if concepts:
+        found -= {"Data Analysis", "Static Website"}   # only for projects nothing else describes
+    if concepts & {"MERN", "MEAN"}:
+        found -= {"Node.js Full Stack", "Node.js Backend", "Frontend"}
+    if found | concepts:
+        return sorted(found | concepts)
+    return ["Data Analysis"] if t & _REPORTING_SKILLS else ["Other"]
+
+
+def count_resume_categories(projects) -> str:
+    """``"MERN (2); GenAI / LLM (1)"`` over the resume's projects; a project can be in more than one category."""
+    counts = Counter(c for p in projects for c in resume_categories(p.technologies))
+    return analyzer.format_categories(sorted(counts.items(), key=lambda item: (item[0] == "Other", -item[1], item[0])))
+
+
 def fill_project_columns(row: dict, project_result: ProjectExtractionResult) -> None:
-    """num_projects, project_names, projects_needs_review, projects_summary, unrecognized_technologies, projects_json."""
+    """num_projects, project_names, resume_project_categories, projects_needs_review, projects_summary, unrecognized_technologies, projects_json."""
     row["num_projects"] = len(project_result.projects)
     row["project_names"] = "; ".join(p.name or "(untitled)" for p in project_result.projects)
+    row["resume_project_categories"] = count_resume_categories(project_result.projects)
     row["projects_needs_review"] = project_result.needs_review
     row["projects_summary"] = summarize_projects(project_result)
     row["unrecognized_technologies"] = "; ".join(
