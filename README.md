@@ -1,6 +1,133 @@
-# Resume Extractor (no LLM) — Phase 1
+# Resume Tool
 
-## GitHub repository scheduling
+Shortlists candidates from their resumes: reads skills, projects and experience,
+checks their GitHub code, ranks them against a job description and, optionally,
+adds results from the placement team's sheet. Matching is rule-based and uses
+local dictionaries; Gemini is an optional helper.
+
+## What you can do
+
+Tick any of these; each works on its own or together.
+
+| Step | What it does |
+| --- | --- |
+| **Resume analysis** | Skills, projects (with categories such as `MERN (2); AI/ML (1)`), jobs and internships, from a list of `phone, resume link` |
+| **GitHub analysis** | Technologies and project types found in the candidate's code; also runs from pasted GitHub links or a results CSV |
+| **Rank candidates** | Top N for a job description or a list of skills, with an optional Gemini shortlist |
+| **Map placement data** | Competency level, TR status, bucket and exam score, matched by phone number |
+
+Results download as CSV, XLSX or JSON.
+
+## Install and run
+
+### Windows, one click
+
+1. Install Python 3.12 from https://www.python.org/downloads/ and tick **Add python.exe to PATH**.
+2. Download this repository (or unzip the package you were sent).
+3. Double-click `setup.bat`. It installs everything and adds a **Resume Tool** desktop shortcut.
+4. Double-click the shortcut.
+
+Step-by-step instructions: [SETUP_GUIDE.txt](SETUP_GUIDE.txt).
+
+### Docker
+
+Needs Docker (Docker Desktop needs a paid licence in larger companies; check before installing).
+
+```powershell
+docker build -t resume-tool .
+docker run --rm -p 127.0.0.1:8501:8501 -v "${PWD}/.streamlit:/app/.streamlit:ro" -v resume-cache:/data resume-tool
+```
+
+Open http://localhost:8501. Keys are read from `.streamlit/secrets.toml` on your
+machine and are never built into the image. For placement data, add this before
+`resume-tool` at the end of the command:
+
+```powershell
+-v "${HOME}/.resume-tool/sheet-key.json:/home/app/.resume-tool/sheet-key.json:ro"
+```
+
+`127.0.0.1:` keeps the app private to your computer. Removing it lets others on
+your network open it, and the app has **no password**.
+
+### Manual (any system)
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1        # macOS / Linux: source .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Optional, for scanned PDFs: `pip install rapidocr-onnxruntime`.
+
+## Keys
+
+Copy `secrets.toml.example` to `.streamlit/secrets.toml` and fill in what you need.
+
+| Setting | Used for | Without it |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Better project and experience extraction, shortlist | Rule-based extraction, no Gemini shortlist |
+| `GITHUB_TOKENS` | GitHub analysis | Stops after a few candidates |
+| `TECH_CACHE_URL` | Sharing analysed repositories with teammates | Each computer keeps its own cache |
+| `ASSESSMENT_SHEET_ID` + `sheet-key.json` | Placement data | The step is unavailable |
+
+**Never commit keys, resumes or results.** They contain passwords and candidates' personal details.
+
+## Features in detail
+
+**Gemini (optional).** Set `GEMINI_API_KEY` (environment or Streamlit
+secrets; use a paid-tier key) and tick the sidebar box, or pass `--gemini` to
+`run_batch_cli.py`. Gemini then (1) finds the projects, jobs, internships and listed skills of
+every resume, which is more accurate than the rules on unusual layouts, and
+(2) reads PDFs that cannot be read even with OCR. For (1), phone numbers, email
+addresses and LinkedIn links are removed before the text is sent; unreadable PDFs
+are sent as files. Each project name, and each job's company or role, must appear
+in the resume, and technologies still come from the dictionary. If a call fails,
+the rule-based results are kept. Rows
+that used Gemini are listed in the `gemini_assist` column. `GEMINI_MODEL`
+(default `gemini-3.5-flash-lite`) and `GEMINI_MAX_CALLS` (spend cap, default
+500) tune it.
+
+**Project categories.** Resume analysis fills `resume_project_categories`, for
+example `MERN (2); AI/ML (1); GenAI / LLM (1)`, from the skills each project
+names (not its title). A project can count in more than one category.
+
+**Shortlist for a job.** Enter the must-have skills to rank every candidate for
+free and see the top N. Optionally, Gemini (`GEMINI_REVIEW_MODEL`, default
+`gemini-3.8-flash`) reads your top N, or more of them if you choose, and returns
+the best N with reasons.
+
+**Placement sheet (optional).** Tick *Map placement data* to add each
+candidate's competency levels, technical round status, bucket and exam score, matched by phone number
+from the placement team's Google Sheet. Share the sheet (view only) with a
+Google service account, save its JSON key as `~/.resume-tool/sheet-key.json`
+(outside this folder) and set `ASSESSMENT_SHEET_ID` in the Streamlit secrets.
+It works on its own (on any CSV with phone numbers) or with ranking, where,
+among candidates with the same number of must-have skills, a higher level in the
+area the job needs ranks first. The app never changes the sheet.
+
+**Shared cache (Postgres / Neon).** Set `TECH_CACHE_URL` (environment variable,
+`.env`, or Streamlit secrets) to a Postgres connection string and everyone using
+it shares one cache: each run first looks up its repositories in the database
+(one query), analyses only the missing ones, and adds them on save. The shared
+table (`tech_cache`) is add-only, so nobody's rows are pruned. If the database
+is unreachable the run falls back to the local file and does not fail. The
+connection string contains a password: keep it in secrets, never in the code.
+
+### Training-company projects
+
+`dictionaries/internal_projects.txt` lists projects assigned by the training
+company (one per line; text in brackets is an alternative name). They are not the
+candidate's own work: resume projects with these titles are removed from
+`num_projects`, `project_names`, `projects_json` and ranking, technologies written
+only inside them are removed from `tech_projects` / `technologies`, and the
+removed titles are listed in the `internal_projects` column. GitHub repositories
+with these names are skipped as `internal_training_project`. Matching ignores
+case, punctuation, plural "s", words such as App/Page/Website and a trailing
+description ("Nxt Trendz – E-commerce App | React" matches "Nxt Trendz"), but a
+listed name inside a longer title ("AI Chatbot with RAG") does not match.
+
+## GitHub analysis
 
 Under **GitHub → Repository scan method**, choose **Git clone** or **GitHub API
 (token)**. The GitHub API is the default and needs a token; Git clone needs Git installed. API mode fetches the default branch
@@ -83,67 +210,10 @@ and no libraries, so a "dsa-visualizer" built with React still counts. Stars,
 commits and contributors are never used. Private, deleted (HTTP 404) or blocked
 repositories are reported as failures and are not cached.
 
-### Training-company projects
-
-`dictionaries/internal_projects.txt` lists projects assigned by the training
-company (one per line; text in brackets is an alternative name). They are not the
-candidate's own work: resume projects with these titles are removed from
-`num_projects`, `project_names`, `projects_json` and ranking, technologies written
-only inside them are removed from `tech_projects` / `technologies`, and the
-removed titles are listed in the `internal_projects` column. GitHub repositories
-with these names are skipped as `internal_training_project`. Matching ignores
-case, punctuation, plural "s", words such as App/Page/Website and a trailing
-description ("Nxt Trendz – E-commerce App | React" matches "Nxt Trendz"), but a
-listed name inside a longer title ("AI Chatbot with RAG") does not match.
-
 The repository cache is a local SQLite database (`tech-cache.db`; an old
 `tech-cache.json` is imported once). It is saved even when a run is interrupted,
 and saving drops entries from older detection versions and superseded pushes.
 `TECH_CACHE_PATH` moves the file.
-
-**Gemini (optional).** Set `GEMINI_API_KEY` (environment or Streamlit
-secrets; use a paid-tier key) and tick the sidebar box, or pass `--gemini` to
-`run_batch_cli.py`. Gemini then (1) finds the projects, jobs, internships and listed skills of
-every resume, which is more accurate than the rules on unusual layouts, and
-(2) reads PDFs that cannot be read even with OCR. For (1), phone numbers, email
-addresses and LinkedIn links are removed before the text is sent; unreadable PDFs
-are sent as files. Each project name, and each job's company or role, must appear
-in the resume, and technologies still come from the dictionary. If a call fails,
-the rule-based results are kept. Rows
-that used Gemini are listed in the `gemini_assist` column. `GEMINI_MODEL`
-(default `gemini-3.5-flash-lite`) and `GEMINI_MAX_CALLS` (spend cap, default
-500) tune it.
-
-**Placement sheet (optional).** Tick *Map placement data* to add each
-candidate's competency levels, technical round status, bucket and exam score, matched by phone number
-from the placement team's Google Sheet. Share the sheet (view only) with a
-Google service account, save its JSON key as `~/.resume-tool/sheet-key.json`
-(outside this folder) and set `ASSESSMENT_SHEET_ID` in the Streamlit secrets.
-It works on its own (on any CSV with phone numbers) or with ranking, where,
-among candidates with the same number of must-have skills, a higher level in the
-area the job needs ranks first. The app never changes the sheet.
-
-**Project categories.** Resume analysis fills `resume_project_categories`, for
-example `MERN (2); AI/ML (1); GenAI / LLM (1)`, from the skills each project
-names (not its title). A project can count in more than one category.
-
-**Steps.** Tick any of *Resume analysis*, *GitHub analysis* and *Rank
-candidates*. GitHub can run on its own from pasted GitHub links or from a
-results CSV. Ranking asks for a job description or skills; whether GitHub is
-analysed and counted is your choice.
-
-**Shortlist for a job.** Enter the must-have skills to rank every candidate for
-free and see the top N. Optionally, Gemini (`GEMINI_REVIEW_MODEL`, default
-`gemini-3.8-flash`) reads your top N, or more of them if you choose, and returns
-the best N with reasons.
-
-**Shared cache (Postgres / Neon).** Set `TECH_CACHE_URL` (environment variable,
-`.env`, or Streamlit secrets) to a Postgres connection string and everyone using
-it shares one cache: each run first looks up its repositories in the database
-(one query), analyses only the missing ones, and adds them on save. The shared
-table (`tech_cache`) is add-only, so nobody's rows are pruned. If the database
-is unreachable the run falls back to the local file and does not fail. The
-connection string contains a password: keep it in secrets, never in the code.
 
 The sidebar's maximum *listed* repositories is an earlier API paging cap. Raise
 it if relevant repositories may be outside the newest listed pages. A deferred
@@ -157,15 +227,6 @@ warnings identify the token by its configuration source, such as
 `GITHUB_TOKENS entry #2`. Batch summaries distinguish
 cache reuse, metadata deferral, empty repositories, failures, and clone avoidance.
 
-Rule-based extraction of sections, technologies and per-project technology usage.
-
-## Status
-| Module | State |
-|---|---|
-| `app/section_detector.py` | implemented, tested |
-| `app/technology_matcher.py` | not started |
-| `app/project_extractor.py` | not started |
-
 ## Architecture
 ```
 resume text ──► SectionDetector ──► {"projects": "...", ...} + offsets
@@ -178,12 +239,10 @@ Dependencies point one way: `project_extractor` takes a matcher instance; neithe
 `section_detector` nor `technology_matcher` imports anything from the others.
 
 ## Running the tests
+
+```powershell
+python -m unittest test_section_detector test_project_extractor test_technology_inference test_candidate_ranker test_csv_export test_evidence_features test_github_api_scan test_repository_filter test_repository_analysis test_internal_projects test_github_profile test_resume_download test_sheet_cells test_network_retry test_resume_repair test_steps test_assessment_sheet
 ```
-python -m unittest tests.test_section_detector -v   # unit tests
-python tests/test_section_detector.py               # report: input / expected / actual / status, P/R/F1, timing
-```
-Modules in `app/` import each other as top-level modules (`from section_detector import ...`);
-tests add `app/` to `sys.path`.
 
 ## section_detector notes
 * Heading = whole normalised line equals a known alias (never substring matching).

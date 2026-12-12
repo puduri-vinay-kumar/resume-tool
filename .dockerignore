@@ -1,0 +1,23 @@
+# Never put keys, candidate data or local files into the image
+.git
+.streamlit
+**/secrets.toml
+**/sheet-key.json
+.env
+.env.*
+**/*.csv
+**/*.xlsx
+**/*.pdf
+**/*.docx
+**/*.zip
+**/*.log
+logs/
+sample_resumes/
+output_full.json
+tech-cache*
+.venv/
+venv/
+**/__pycache__/
+.vscode/
+.devcontainer/
+.pytest_cache/
