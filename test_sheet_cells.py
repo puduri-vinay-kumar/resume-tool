@@ -49,13 +49,13 @@ class FitCellTests(unittest.TestCase):
 
 
 def frame():
-    return pd.DataFrame([{"phone": "9876543210", "resume_link": "https://example.com/a.pdf", "num_projects": "2",
+    return pd.DataFrame([{"phone": "9876543210", "resume_link": "https://example.com/a.pdf", "num_external_projects": "2",
                           "github_evidence_details": HUGE, "github_tech_stack": "Python; Java"}])
 
 
 class ExportTests(unittest.TestCase):
     def test_csv_export_has_no_oversized_cell_and_keeps_the_layout(self):
-        payload = app.table_csv_bytes(frame(), ["phone", "num_projects", "github_evidence_details", "github_tech_stack"])
+        payload = app.table_csv_bytes(frame(), ["phone", "num_external_projects", "github_evidence_details", "github_tech_stack"])
         rows = list(csv.reader(io.StringIO(payload.decode("utf-8-sig"))))
         self.assertEqual(len(rows), 2)                                  # header + one record, not split across rows
         self.assertTrue(all(len(cell) <= sheet_cells.MAX_CELL_CHARS for row in rows for cell in row))

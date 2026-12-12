@@ -155,7 +155,7 @@ class GitHubInputTests(unittest.TestCase):
 
     def test_a_results_file_keeps_its_resume_columns(self):
         frame = pd.DataFrame([{"phone": "1", "github_profile": "https://github.com/asha", "tech_skills": "SQL",
-                               "project_names": "Expense Tracker"}])
+                               "external_projects": "Expense Tracker"}])
         item = app.items_from_results(frame)[0]
         self.assertEqual((item.profiles, item.row["status"], item.row["tech_skills"]), (["asha"], "ok", "SQL"))
         self.assertEqual(item.project_result["projects"][0]["project_name"], "Expense Tracker")

@@ -119,9 +119,10 @@ connection string contains a password: keep it in secrets, never in the code.
 `dictionaries/internal_projects.txt` lists projects assigned by the training
 company (one per line; text in brackets is an alternative name). They are not the
 candidate's own work: resume projects with these titles are removed from
-`num_projects`, `project_names`, `projects_json` and ranking, technologies written
+`external_projects`, `projects_json` and ranking, technologies written
 only inside them are removed from `tech_projects` / `technologies`, and the
-removed titles are listed in the `internal_projects` column. GitHub repositories
+removed titles are listed in the `internal_projects` column, next to `external_projects`
+(the candidate's own), each with its count. GitHub repositories
 with these names are skipped as `internal_training_project`. Matching ignores
 case, punctuation, plural "s", words such as App/Page/Website and a trailing
 description ("Nxt Trendz – E-commerce App | React" matches "Nxt Trendz"), but a

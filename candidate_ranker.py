@@ -152,7 +152,7 @@ def score_candidate(
         pending_repos = 0
     project_count, project_names = _matching_projects(row, mandatory, matcher)
     try:
-        total_projects = int(_cell(row.get("num_projects")))
+        total_projects = int(_cell(row.get("num_external_projects", row.get("num_projects"))))
     except ValueError:
         total_projects = None
     tech_met = bool(total and coverage >= threshold)

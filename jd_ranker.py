@@ -32,7 +32,7 @@ GOOD_TO_HAVE_SHARE = 10          # of the 100-point score, when good-to-have ski
 
 RESULT_COLUMNS = [
     "rank", "phone", "score", "must_have_matched", "in_experience", "in_projects", "in_github", "only_listed",
-    "missing_skills", "good_to_have", "num_projects", "resume_link", "github_profile",
+    "missing_skills", "good_to_have", "num_external_projects", "resume_link", "github_profile",
 ]
 
 _OPTIONAL_HEADING = re.compile(
@@ -119,7 +119,7 @@ def candidate_profile(row: Mapping[str, object], include_github: bool = True) ->
     if projects:
         parts.append("PROJECTS:\n" + "\n".join(projects))
     else:
-        summary = _cell(row, "projects_summary") or _cell(row, "project_names")
+        summary = _cell(row, "projects_summary") or _cell(row, "external_projects") or _cell(row, "project_names")
         if summary:
             parts.append("PROJECTS:\n" + summary)
     for label, section, details in (("WORK EXPERIENCE", "experience", "experience_evidence_details"),
@@ -190,7 +190,7 @@ def rank(
             "in_experience": join(hits["experience"]), "in_projects": join(hits["projects"]),
             "in_github": join(hits["github"]), "only_listed": join(only_listed),
             "missing_skills": ", ".join(missing), "good_to_have": join(extras),
-            "num_projects": row.get("num_projects", ""), "resume_link": row.get("resume_link", ""),
+            "num_external_projects": row.get("num_external_projects", row.get("num_projects", "")), "resume_link": row.get("resume_link", ""),
             "github_profile": row.get("github_profile", ""),
         })
     results.sort(key=lambda r: (-r["_matched"], -r["score"]))

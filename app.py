@@ -4,7 +4,7 @@
 
 Input : phone number + resume link (pasted list or CSV upload)
 Output: output.csv - one row per resume with these core columns:
-        phone, resume_link, num_projects, project_names, tech_skills,
+        phone, resume_link, num_external_projects, external_projects, num_internal_projects, internal_projects, tech_skills,
         tech_projects, tech_experience, tech_internships, tech_certifications,
         tech_achievements, github_profile, repos_count, github_tech_stack,
         project_categories, technologies.
@@ -129,15 +129,17 @@ SECTION_KEYS = [
 BASE_COLUMNS = [
     "phone", "resume_link", "status", "error_stage", "error", "file_type",
     "text_chars", "num_sections", "sections_found",
-    "num_technologies", "technologies", "num_projects", "project_names", "resume_project_categories", "projects_needs_review", "warnings",
+    "num_technologies", "technologies", "num_external_projects", "external_projects", "resume_project_categories", "projects_needs_review", "warnings",
 ]
 # Technologies per section; "preamble" = text before the first heading,
 # "other" = headings we recognise but do not export (Hobbies, Languages, ...).
 TECH_SECTION_KEYS = SECTION_KEYS + ["preamble", "other"]
 TECH_COLUMNS = [f"tech_{k}" for k in TECH_SECTION_KEYS]
-# internal_projects: resume projects assigned by the training company, removed from every project/technology column
+# internal_projects: resume projects assigned by the training company, removed from every project/technology column;
+# external_projects are the rest (the candidate's own)
 # gemini_assist: "text" and/or "projects" when the optional Gemini fallback helped with this resume (empty otherwise)
-PROJECT_COLUMNS = ["projects_summary", "unrecognized_technologies", "inferred_technologies", "internal_projects",
+PROJECT_COLUMNS = ["projects_summary", "unrecognized_technologies", "inferred_technologies",
+                   "num_internal_projects", "internal_projects",
                    "gemini_assist", "num_experience", "experience_summary", "num_internships", "internship_summary"]
 EVIDENCE_COLUMNS = [
     "github_evidence_details", "verified_project_repositories", "project_repo_match_confidence",
@@ -161,7 +163,8 @@ ALL_COLUMNS = (BASE_COLUMNS + SECTION_KEYS + TECH_COLUMNS + PROJECT_COLUMNS + GI
 
 # The columns of the downloadable output.csv, in this order.
 OUTPUT_COLUMNS = [
-    "phone", "resume_link", "num_projects", "project_names", "resume_project_categories",
+    "phone", "resume_link", "num_external_projects", "external_projects", "num_internal_projects", "internal_projects",
+    "resume_project_categories",
     "num_experience", "experience_summary",
     "num_internships", "internship_summary",
     "tech_skills", "tech_projects", "tech_experience", "tech_internships",
@@ -170,7 +173,7 @@ OUTPUT_COLUMNS = [
 ]
 # Optional extras (sidebar checkbox) that explain failures and uncertainty.
 DIAGNOSTIC_COLUMNS = [
-    "status", "error_stage", "error", "projects_needs_review", "projects_summary", "internal_projects",
+    "status", "error_stage", "error", "projects_needs_review", "projects_summary",
     "unrecognized_technologies", "inferred_technologies", "gemini_assist", "github_group", "github_confidence", "github_candidates", "github_status",
     "github_notes", "warnings",
 ]
@@ -799,9 +802,10 @@ def count_resume_categories(projects) -> str:
 
 
 def fill_project_columns(row: dict, project_result: ProjectExtractionResult) -> None:
-    """num_projects, project_names, resume_project_categories, projects_needs_review, projects_summary, unrecognized_technologies, projects_json."""
-    row["num_projects"] = len(project_result.projects)
-    row["project_names"] = "; ".join(p.name or "(untitled)" for p in project_result.projects)
+    """num_external_projects, external_projects, num_internal_projects, resume_project_categories, projects_needs_review, projects_summary, unrecognized_technologies, projects_json."""
+    row["num_external_projects"] = len(project_result.projects)
+    row["external_projects"] = "; ".join(p.name or "(untitled)" for p in project_result.projects)
+    row["num_internal_projects"] = len([n for n in str(row.get("internal_projects", "")).split("; ") if n])
     row["resume_project_categories"] = count_resume_categories(project_result.projects)
     row["projects_needs_review"] = project_result.needs_review
     row["projects_summary"] = summarize_projects(project_result)
@@ -1489,7 +1493,9 @@ def items_from_results(frame: pd.DataFrame) -> list[Processed]:
         row.update(record)
         row["status"] = row["status"] or "ok"          # a download without diagnostic columns has no status
         user = github_username(row["github_profile"])
-        names = [n for n in str(row.get("project_names", "")).split("; ") if n]
+        row["external_projects"] = row["external_projects"] or str(record.get("project_names", ""))
+        row["num_external_projects"] = row["num_external_projects"] or record.get("num_projects", "")
+        names = [n for n in str(row["external_projects"]).split("; ") if n]
         projects = {"projects": [{"project_name": n, "description": "", "technologies": [], "links": []} for n in names]}
         items.append(Processed(row, project_result=projects, profiles=[user] if user else []))
     return items

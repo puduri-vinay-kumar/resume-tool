@@ -11,7 +11,7 @@ What the sheet contains, for the columns passed in:
 * a styled, frozen header row with filter buttons (and the first column frozen, normally ``phone``)
 * a sensible width per known column, wrapped text, top-aligned cells
 * ``phone`` stored as TEXT (leading zeros and "+" survive; no ="..." trick needed)
-* ``num_projects`` / ``repos_count`` stored as real numbers
+* ``num_external_projects`` / ``repos_count`` stored as real numbers
 * a single resume / GitHub URL in a cell becomes a clickable link
 * every other value is written as a plain string, never as a formula: resume text that happens to
   start with ``=`` cannot execute
@@ -32,8 +32,8 @@ from sheet_cells import MAX_CELL_CHARS, fit_cell
 __all__ = ["COLUMN_WIDTHS", "dataframe_to_xlsx"]
 
 COLUMN_WIDTHS: dict[str, int] = {
-    "phone": 16, "resume_link": 38, "num_projects": 13, "project_names": 42,
-    "resume_project_categories": 34,
+    "phone": 16, "resume_link": 38, "num_external_projects": 13, "external_projects": 42,
+    "resume_project_categories": 34, "num_internal_projects": 13, "internal_projects": 36,
     "num_experience": 15, "experience_summary": 55, "num_internships": 16, "internship_summary": 55,
     "tech_skills": 45, "tech_projects": 45, "tech_experience": 40, "tech_internships": 32,
     "tech_certifications": 32, "tech_achievements": 32,
@@ -62,7 +62,7 @@ COLUMN_WIDTHS: dict[str, int] = {
     "github_deferred_repository_names": 54,
 }
 DEFAULT_WIDTH = 30
-NUMERIC_COLUMNS = frozenset({"num_projects", "num_experience", "num_internships", "repos_count", "technology_match_percentage",
+NUMERIC_COLUMNS = frozenset({"num_external_projects", "num_internal_projects", "num_experience", "num_internships", "repos_count", "technology_match_percentage",
                              "evidence_score", "matched_mandatory_groups", "total_mandatory_groups",
                              "total_projects", "matching_projects_count"})
 NUMERIC_COLUMNS = NUMERIC_COLUMNS | {"recent_repositories_count", "active_repositories_count",

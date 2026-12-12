@@ -56,8 +56,8 @@ class ProjectRecoveryTests(unittest.TestCase):
         ])
         item = run(NO_PROJECT_SECTION, fake)
         row = item.row
-        self.assertEqual(row["num_projects"], 1)                       # the invented one was dropped
-        self.assertEqual(row["project_names"], "Library Portal")
+        self.assertEqual(row["num_external_projects"], 1)                       # the invented one was dropped
+        self.assertEqual(row["external_projects"], "Library Portal")
         self.assertEqual(row["gemini_assist"], "projects")
         self.assertIn("gemini_projects", row["warnings"])
         project = json.loads(row["projects_json"])["projects"][0]
@@ -74,7 +74,7 @@ class ProjectRecoveryTests(unittest.TestCase):
         text = WITH_PROJECTS + "PERSONAL TRAITS\nAdaptability\n"
         item = run(text, fake)
         self.assertEqual(fake.calls, 1)
-        self.assertEqual(item.row["project_names"], "Expense Tracker")
+        self.assertEqual(item.row["external_projects"], "Expense Tracker")
         self.assertEqual(item.row["gemini_assist"], "projects")
 
     def test_tools_named_further_down_a_project_are_kept(self):
@@ -90,17 +90,17 @@ class ProjectRecoveryTests(unittest.TestCase):
 
     def test_an_empty_answer_means_no_projects(self):
         item = run(WITH_PROJECTS, FakeGemini(projects=[]))
-        self.assertEqual(item.row["num_projects"], 0)
+        self.assertEqual(item.row["num_external_projects"], 0)
 
     def test_failure_keeps_the_projects_found_by_the_rules(self):
         item = run(WITH_PROJECTS, FakeGemini(error="HTTP 503 after 3 attempts"))
-        self.assertEqual(item.row["project_names"], "Expense Tracker")
+        self.assertEqual(item.row["external_projects"], "Expense Tracker")
         self.assertEqual(item.row["gemini_assist"], "")
 
     def test_only_invented_names_keeps_the_rule_result(self):
         fake = FakeGemini(projects=[{"name": "Invented Rocket Game", "description": "", "technologies": [], "dates": ""}])
         item = run(WITH_PROJECTS, fake)
-        self.assertEqual(item.row["project_names"], "Expense Tracker")
+        self.assertEqual(item.row["external_projects"], "Expense Tracker")
         self.assertIn("gemini:projects_failed", item.row["warnings"])
 
     def test_names_match_text_that_lost_its_spaces(self):
@@ -117,17 +117,17 @@ class ProjectRecoveryTests(unittest.TestCase):
     def test_gemini_failure_keeps_the_rule_result_and_adds_a_warning(self):
         item = run(NO_PROJECT_SECTION, FakeGemini(error="HTTP 503 after 3 attempts"))
         self.assertEqual(item.row["status"], "ok")
-        self.assertEqual(item.row["num_projects"], 0)
+        self.assertEqual(item.row["num_external_projects"], 0)
         self.assertIn("gemini:projects_failed", item.row["warnings"])
 
     def test_without_a_client_nothing_changes(self):
         item = run(NO_PROJECT_SECTION, None)
-        self.assertEqual((item.row["num_projects"], item.row["gemini_assist"]), (0, ""))
+        self.assertEqual((item.row["num_external_projects"], item.row["gemini_assist"]), (0, ""))
 
     def test_training_company_projects_from_gemini_are_dropped(self):
         fake = FakeGemini(projects=[{"name": "Nxt Trendz", "description": "", "technologies": [], "dates": ""}])
         item = run(NO_PROJECT_SECTION + "Nxt Trendz clone built in React.\n", fake)
-        self.assertEqual(item.row["num_projects"], 0)
+        self.assertEqual(item.row["num_external_projects"], 0)
         self.assertEqual(item.row["internal_projects"], "Nxt Trendz")
 
 
@@ -193,7 +193,7 @@ class UnreadablePdfTests(unittest.TestCase):
         self.assertEqual(item.row["status"], "ok")
         self.assertIn("gemini:text_from_unreadable_pdf", item.row["warnings"])
         self.assertEqual(item.row["gemini_assist"], "text+projects")
-        self.assertEqual(item.row["project_names"], "Expense Tracker")
+        self.assertEqual(item.row["external_projects"], "Expense Tracker")
 
     def test_corrupt_pdf_goes_to_gemini_too(self):
         err = app.ResumeError("parse", "PDF could not be read")

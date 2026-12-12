@@ -29,7 +29,7 @@ class RankingTests(unittest.TestCase):
                 for i in range(2)
             ] if techs else []
             row["projects_json"] = json.dumps({"projects": projects})
-            row["num_projects"] = len(projects)
+            row["num_external_projects"] = len(projects)
         return row
 
     def test_alias_or_group_exact_matching_and_optional(self):
@@ -77,7 +77,7 @@ class RankingTests(unittest.TestCase):
 
     def test_matching_project_thresholds_and_deduplication(self):
         single = self.row(
-            tech_projects="Python; Docker", num_projects=3,
+            tech_projects="Python; Docker", num_external_projects=3,
             projects_json=json.dumps({"projects": [
                 {"project_name": "Relevant", "technologies": ["Python", "Docker"], "start": 0, "end": 50},
                 {"project_name": "Unrelated", "technologies": ["Java"], "start": 51, "end": 90},

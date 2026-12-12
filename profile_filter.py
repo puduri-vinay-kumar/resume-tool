@@ -16,7 +16,7 @@ in_list / not_in_list     the whole cell equals one of a list of values (typed, 
                           Excel / CSV / TXT); optional phone mode compares the last 10 digits
 is_empty / not_empty      blank (or a placeholder such as NA, N/A, none, -) / not blank
 num_ge / num_le / num_eq / num_between
-                          numeric comparison for count columns (repos_count, num_projects)
+                          numeric comparison for count columns (repos_count, num_external_projects)
 
 Design rules (each one exists because the original filter got it wrong):
 

@@ -14,7 +14,7 @@ class CsvExportTests(unittest.TestCase):
     def test_rfc4180_round_trip_preserves_special_cell_content(self):
         frame = pd.DataFrame([{
             "phone": "08810931580",
-            "project_names": 'API, "Search"\nService',
+            "external_projects": 'API, "Search"\nService',
             "tech_skills": "Python; Django; café",
         }])
 
@@ -22,10 +22,10 @@ class CsvExportTests(unittest.TestCase):
         self.assertTrue(payload.startswith(b"\xef\xbb\xbf"))
         text = payload.decode("utf-8-sig")
         self.assertIn("\r\n", text)
-        self.assertTrue(text.startswith('"phone","project_names","tech_skills"\r\n'))
+        self.assertTrue(text.startswith('"phone","external_projects","tech_skills"\r\n'))
         rows = list(csv.reader(io.StringIO(text, newline="")))
         self.assertEqual(rows, [
-            ["phone", "project_names", "tech_skills"],
+            ["phone", "external_projects", "tech_skills"],
             ["08810931580", 'API, "Search"\nService', "Python; Django; café"],
         ])
 

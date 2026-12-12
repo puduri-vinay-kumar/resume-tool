@@ -54,7 +54,8 @@ class ResumePipelineTests(unittest.TestCase):
         row = item.row
         self.assertIn(row["status"], ("ok", "partial"))
         self.assertEqual(row["internal_projects"], "Nxt Trendz – E-commerce App")
-        self.assertEqual(row["num_projects"], 1)
+        self.assertEqual((row["num_external_projects"], row["num_internal_projects"]), (1, 1))
+        self.assertEqual(row["external_projects"], "Expense Tracker")
         self.assertEqual([p["project_name"] for p in json.loads(row["projects_json"])["projects"]],
                          ["Expense Tracker"])
         self.assertEqual(set(row["tech_projects"].split("; ")), {"Django", "PostgreSQL"})

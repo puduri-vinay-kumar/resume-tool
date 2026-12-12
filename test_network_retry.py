@@ -60,7 +60,7 @@ class GeminiRetryTests(unittest.TestCase):
         item = resume(warnings=f"other:warning; {UNREACHED}")
         counts = retry([item], gemini=FakeGemini(), matcher=self.matcher)
         self.assertEqual((counts["gemini_failed"], counts["gemini_recovered"]), (1, 1))
-        self.assertEqual(item.row["project_names"], "Expense Tracker")
+        self.assertEqual(item.row["external_projects"], "Expense Tracker")
         self.assertNotIn("projects_failed", item.row["warnings"])
         self.assertIn("other:warning", item.row["warnings"])
         self.assertEqual(retry([item], gemini=FakeGemini(), matcher=self.matcher)["gemini_failed"], 0)
