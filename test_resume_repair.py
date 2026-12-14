@@ -1,5 +1,7 @@
 """Unreliable PDF text layers are read with OCR, and resume repository links identify project repositories."""
+import pickle
 import unittest
+from unittest.mock import MagicMock, patch
 from unittest import mock
 
 import app
@@ -74,6 +76,14 @@ class ProjectRepositoryTests(unittest.TestCase):
         found = app._repository_links("code: github.com/a/one.", ["https://github.com/a/two.git", "https://github.com/a"])
         self.assertEqual(found, ["https://github.com/a/two.git", "https://github.com/a/one"])
 
+
+class ReloadedCodeTests(unittest.TestCase):
+    def test_pdf_reading_survives_a_worker_that_rejects_the_function(self):
+        pool = MagicMock()
+        pool.submit.return_value.result.side_effect = pickle.PicklingError("it's not the same object")
+        with patch.object(app, "_get_parse_pool", return_value=pool):
+            self.assertEqual(app._in_worker(str.upper, "resume"), "RESUME")
+        self.assertFalse(app._parse_pool_broken)
 
 if __name__ == "__main__":
     unittest.main()

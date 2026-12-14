@@ -22,8 +22,8 @@ class ProgressTests(unittest.TestCase):
         self.folder = folder.name
         self.downloads = []
 
-    def run_batch(self, settings="a", reuse=True, progress_cb=None, download=None):
-        store = progress_store.ProgressStore(settings, self.folder)
+    def run_batch(self, settings="a", reuse=True, progress_cb=None, download=None, version="1"):
+        store = progress_store.ProgressStore(settings, self.folder, version=version)
         store.reuse = reuse
         matcher = TechnologyMatcher()
 
@@ -60,6 +60,11 @@ class ProgressTests(unittest.TestCase):
         self.run_batch(settings="b")
         self.run_batch(reuse=False)
         self.assertEqual(len(self.downloads), 6)
+
+    def test_an_updated_tool_keeps_the_progress_and_says_so(self):
+        self.run_batch()
+        _, store = self.run_batch(version="2")
+        self.assertEqual((len(self.downloads), len(store.reused), len(store.older)), (2, 2, 2))
 
     def test_failures_are_not_saved(self):
         def broken(url):

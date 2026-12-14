@@ -95,7 +95,7 @@ names (not its title). A project can count in more than one category.
 **Saved progress.** Each finished resume is saved on the computer running the
 app (`~/.resume-tool/progress`, deleted after 7 days; it holds candidate
 details). If the tab is closed or goes to sleep, run the same list again: saved
-resumes are reused and only the rest are read. GitHub analysis is repeated, but
+resumes are reused and only the rest are read, also after the tool is updated. GitHub analysis is repeated, but
 quickly, from the repository cache. Untick *Continue from saved progress* to
 read everything again.
 

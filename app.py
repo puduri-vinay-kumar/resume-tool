@@ -31,6 +31,7 @@ import io
 import hashlib
 import json
 import os
+import pickle
 import queue
 import re
 import sys
@@ -441,25 +442,30 @@ def _get_parse_pool() -> ProcessPoolExecutor | None:
         return _parse_pool
 
 
+def _in_worker(function: Callable, *args):
+    """``function(*args)`` in a worker process when possible, else in this thread."""
+    global _parse_pool_broken
+    pool = _get_parse_pool()
+    if pool is not None:
+        try:
+            return pool.submit(function, *args).result()
+        except (BrokenProcessPool, OSError, RuntimeError):
+            _parse_pool_broken = True          # worker processes cannot start here: parse in-thread from now on
+        except pickle.PicklingError:
+            pass        # the code was reloaded under a running app, so the workers will not take the old function
+    return function(*args)
+
+
 def _fast_pdf(data: bytes) -> tuple[str, list[str]] | None:
     """Text + hyperlinks in one PyMuPDF pass, in a worker process when possible.
 
     None when PyMuPDF is not installed (the caller uses pdfplumber / pypdf instead).
     Raises ResumeError("parse") when the PDF cannot be read.
     """
-    global _parse_pool_broken
     if not pdf_parse.available():
         return None
-    pool = _get_parse_pool()
-    if pool is not None:
-        try:
-            return pool.submit(pdf_parse.pdf_text_and_links, data, MAX_PDF_PAGES).result()
-        except ValueError as e:
-            raise ResumeError("parse", f"PDF could not be read: {e}") from None
-        except (BrokenProcessPool, OSError, RuntimeError):
-            _parse_pool_broken = True          # worker processes cannot start here: parse in-thread from now on
     try:
-        return pdf_parse.pdf_text_and_links(data, MAX_PDF_PAGES)
+        return _in_worker(pdf_parse.pdf_text_and_links, data, MAX_PDF_PAGES)
     except ValueError as e:
         raise ResumeError("parse", f"PDF could not be read: {e}") from None
 
@@ -489,9 +495,7 @@ def _side_column_skills(data: bytes, matcher: TechnologyMatcher) -> list[str]:
     if not pdf_parse.available():
         return []
     try:
-        pool = _get_parse_pool()
-        text = (pool.submit(pdf_parse.pdf_stored_text, data, MAX_PDF_PAGES).result() if pool is not None
-                else pdf_parse.pdf_stored_text(data, MAX_PDF_PAGES))
+        text = _in_worker(pdf_parse.pdf_stored_text, data, MAX_PDF_PAGES)
     except (ValueError, BrokenProcessPool, OSError, RuntimeError):
         return []
     block = _skills_block(_INVISIBLE.sub("", text))
@@ -500,22 +504,13 @@ def _side_column_skills(data: bytes, matcher: TechnologyMatcher) -> list[str]:
 
 def _ocr_pdf(data: bytes) -> str:
     """OCR a scanned PDF (in a worker process when possible). Raises ResumeError if it cannot yield text."""
-    global _parse_pool_broken
     if not OCR_ENABLED or not pdf_ocr.available():
         raise ResumeError(
             "empty_text",
             "No extractable text (scanned/image-only file; install rapidocr-onnxruntime to enable OCR)",
         )
     try:
-        pool = _get_parse_pool()
-        if pool is not None:
-            try:
-                text = pool.submit(pdf_ocr.ocr_pdf_text, data, OCR_MAX_PAGES).result()
-            except (BrokenProcessPool, OSError, RuntimeError):
-                _parse_pool_broken = True
-                text = pdf_ocr.ocr_pdf_text(data, OCR_MAX_PAGES)
-        else:
-            text = pdf_ocr.ocr_pdf_text(data, OCR_MAX_PAGES)
+        text = _in_worker(pdf_ocr.ocr_pdf_text, data, OCR_MAX_PAGES)
     except ValueError as e:
         raise ResumeError("ocr", f"OCR failed: {e}") from None
     text = text.replace("\x00", "")
@@ -2530,8 +2525,9 @@ def main() -> None:
             if do_resume:
                 gemini_used = gemini_client if use_gemini else None
                 store = progress_store.ProgressStore(
-                    [progress_store.code_version(_here), run_tech, run_projects, engine, extra_text,
-                     sorted(parse_blocked_accounts(blocked_text)), getattr(gemini_used, "model", None)],
+                    [run_tech, run_projects, engine, extra_text, sorted(parse_blocked_accounts(blocked_text)),
+                     getattr(gemini_used, "model", None)],
+                    version=progress_store.code_version(_here),
                 )
                 store.reuse = reuse_progress
                 items = run_batch(
@@ -2546,7 +2542,9 @@ def main() -> None:
                 if store.reused:
                     st.session_state["reused_message"] = (
                         f"{len(store.reused)} of {len(items)} resume(s) were already read in an earlier run and were "
-                        "reused. To read them again, untick 'Continue from saved progress' in the sidebar.")
+                        "reused" + (f" ({len(store.older)} of them before the tool was last updated)" if store.older
+                                    else "") + ". To read them again, untick 'Continue from saved progress' in the "
+                        "sidebar.")
                 # Gemini calls lost to a network drop are made again before moving on.
                 gemini_counts = retry_network_failures(
                     items,
