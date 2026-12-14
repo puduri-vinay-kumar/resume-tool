@@ -92,6 +92,13 @@ that used Gemini are listed in the `gemini_assist` column. `GEMINI_MODEL`
 example `MERN (2); AI/ML (1); GenAI / LLM (1)`, from the skills each project
 names (not its title). A project can count in more than one category.
 
+**Saved progress.** Each finished resume is saved on the computer running the
+app (`~/.resume-tool/progress`, deleted after 7 days; it holds candidate
+details). If the tab is closed or goes to sleep, run the same list again: saved
+resumes are reused and only the rest are read. GitHub analysis is repeated, but
+quickly, from the repository cache. Untick *Continue from saved progress* to
+read everything again.
+
 **Shortlist for a job.** Enter the must-have skills to rank every candidate for
 free and see the top N. Optionally, Gemini (`GEMINI_REVIEW_MODEL`, default
 `gemini-3.8-flash`) reads your top N, or more of them if you choose, and returns
@@ -242,7 +249,7 @@ Dependencies point one way: `project_extractor` takes a matcher instance; neithe
 ## Running the tests
 
 ```powershell
-python -m unittest test_section_detector test_project_extractor test_technology_inference test_candidate_ranker test_csv_export test_evidence_features test_github_api_scan test_repository_filter test_repository_analysis test_internal_projects test_github_profile test_resume_download test_sheet_cells test_network_retry test_resume_repair test_steps test_assessment_sheet
+python -m unittest test_section_detector test_project_extractor test_technology_inference test_candidate_ranker test_csv_export test_evidence_features test_github_api_scan test_repository_filter test_repository_analysis test_internal_projects test_github_profile test_resume_download test_sheet_cells test_network_retry test_resume_repair test_steps test_assessment_sheet test_progress_store
 ```
 
 ## section_detector notes

@@ -1,5 +1,8 @@
 """Running resume analysis, GitHub analysis and ranking independently (no network)."""
+import os
+import tempfile
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 import pandas as pd
@@ -60,6 +63,12 @@ class StepTests(unittest.TestCase):
                              (gemini_fallback, "from_environment"), (github_enricher, "total_rate_limit"),
                              (assessment_sheet, "settings")):
             self.addCleanup(setattr, module, name, getattr(module, name))
+        # progress saved by a test run must not be the user's, nor carry over between tests
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        env = patch.dict(os.environ, {"RESUME_PROGRESS_DIR": folder.name})
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_the_placement_step_is_off_unless_ticked(self):
         self.assertFalse(tick(open_app(), "Map placement data").value)

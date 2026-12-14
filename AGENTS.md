@@ -27,6 +27,7 @@ directory.
 | `pdf_ocr.py` | Optional OCR (RapidOCR) for scanned PDFs with no text layer, and for PDFs whose text layer is nearly empty or full of invisible characters (`app._repair_pdf_text`, tested in `test_resume_repair.py`). Input-layer fallback only: matching, section detection and project extraction stay rule-based. Tested in `test_pdf_ocr.py`. |
 | `jd_ranker.py` | Ranks extracted candidates against must-have / good-to-have skills (typed or picked from a JD) using experience, project, GitHub and listed-skill evidence. Shows the top N. `DEFAULT_WEIGHTS` sets how much each kind of evidence counts (editable in the UI); the user chooses whether GitHub is analysed and counted. The app can then have Gemini (`gemini-3.8-flash`, `GEMINI_REVIEW_MODEL`) read the top N (or more, to find profiles ranked lower). Tested in `test_jd_ranker.py`. |
 | `assessment_sheet.py` | Optional, read-only: reads competency levels, TR status, bucket and coding exam score from the placement Google Sheet (service account), matches candidates by phone. It is its own step ("Map placement data", off by default): alone it adds columns to the results or any CSV with phones; with ranking they appear there and a higher level in the area the JD needs breaks ties between equal skill matches. On when `ASSESSMENT_SHEET_ID` and the key file are present. Tested in `test_assessment_sheet.py` (no network). |
+| `progress_store.py` | Saves each finished resume (keyed by phone, link, run settings and a hash of the code) under `~/.resume-tool/progress` for 7 days, so an interrupted UI run continues. Only complete results are saved. Tested in `test_progress_store.py`. |
 | `gemini_fallback.py` | Optional Gemini (REST) project, job, internship and listed-skill extraction for every resume (one call), and reading of unreadable PDFs. Tested in `test_gemini_fallback.py` (no network). |
 | `run_batch_cli.py` | Chunked, resumable command-line batch runner (low memory; no Streamlit). |
 | `github_profile.py`, `github_enricher.py`, `analyzer.py` | GitHub-profile discovery and repository technology analysis. |
@@ -59,7 +60,7 @@ exports additionally use the packages listed in `requirements.txt`.
 Run the tests from the repository root:
 
 ```powershell
-python -m unittest test_section_detector test_project_extractor test_technology_inference test_candidate_ranker test_csv_export test_evidence_features test_github_api_scan test_repository_filter test_repository_analysis test_internal_projects test_github_profile test_resume_download test_sheet_cells test_network_retry test_resume_repair test_steps test_assessment_sheet
+python -m unittest test_section_detector test_project_extractor test_technology_inference test_candidate_ranker test_csv_export test_evidence_features test_github_api_scan test_repository_filter test_repository_analysis test_internal_projects test_github_profile test_resume_download test_sheet_cells test_network_retry test_resume_repair test_steps test_assessment_sheet test_progress_store
 python test_section_detector.py   # section-detector report with precision/recall and timing
 ```
 

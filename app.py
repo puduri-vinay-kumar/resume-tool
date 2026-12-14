@@ -64,7 +64,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "app"))
 REQUIRED_MODULES = (
     "section_detector", "technology_matcher", "project_extractor", "github_profile", "github_enricher", "analyzer",
     "resume", "xlsx_export", "sheet_cells", "pdf_parse", "pdf_ocr", "candidate_ranker", "experience_extractor",
-    "project_repo_matcher", "gemini_fallback", "jd_ranker",
+    "project_repo_matcher", "gemini_fallback", "jd_ranker", "progress_store",
 )
 _here = Path(__file__).resolve().parent
 _missing = [f"{name}.py" for name in REQUIRED_MODULES
@@ -79,6 +79,7 @@ import gemini_fallback  # noqa: E402
 import github_enricher  # noqa: E402
 import pdf_ocr  # noqa: E402
 import pdf_parse  # noqa: E402
+import progress_store  # noqa: E402
 import sheet_cells  # noqa: E402
 import xlsx_export  # noqa: E402
 import section_detector  # noqa: E402
@@ -1163,21 +1164,29 @@ def run_batch(
     blocked_accounts: tuple[str, ...] = (),
     gemini: gemini_fallback.GeminiClient | None = None,
     on_item: Callable[[Processed], None] | None = None,
+    store: progress_store.ProgressStore | None = None,
 ) -> list[Processed]:
     """Process resumes concurrently (downloads are I/O bound); order preserved.
 
     ``on_item`` is called (from the calling thread) with each finished resume, e.g. ``GitHubPipeline.add``, so later
     stages can start before the whole batch is read. A resume re-run by the slow second pass is reported again.
+    With ``store``, resumes finished in an earlier run are taken from it, and each new one is saved as soon as it is
+    done (by its own thread, so it is kept even if the run is abandoned).
     """
     results: list[Processed | None] = [None] * len(entries)
     extra = {"gemini": gemini} if gemini is not None else {}
 
+    def one(i: int) -> Processed:
+        if store is not None and (item := load_progress(store, *entries[i])) is not None:
+            return item
+        item = process_resume(*entries[i], detector, matcher, extractor, blocked_accounts, **extra)
+        if store is not None:
+            save_progress(store, item)
+        return item
+
     def run_pass(indexes: list[int], pass_workers: int, report: bool) -> None:
         with ThreadPoolExecutor(max_workers=max(1, pass_workers)) as pool:
-            futures = {
-                pool.submit(process_resume, *entries[i], detector, matcher, extractor, blocked_accounts, **extra): i
-                for i in indexes
-            }
+            futures = {pool.submit(one, i): i for i in indexes}
             for done, fut in enumerate(as_completed(futures), 1):
                 results[futures[fut]] = fut.result()
                 if on_item is not None:
@@ -1195,6 +1204,27 @@ def run_batch(
         time.sleep(RETRY_PASS_PAUSE)
         run_pass(transient, min(workers, RETRY_PASS_WORKERS), report=False)
     return results  # type: ignore[return-value]
+
+
+def save_progress(store: progress_store.ProgressStore, item: Processed) -> None:
+    """Keep a resume that was read completely; failures (also a failed Gemini call) are left to be tried again."""
+    row = item.row
+    if row["status"] in ("ok", "partial") and "gemini:projects_failed" not in str(row.get("warnings", "")):
+        kept = {name: value for name, value in vars(item).items() if name != "github"}
+        store.save(row["phone"], row["resume_link"], kept)
+
+
+def load_progress(store: progress_store.ProgressStore, phone: str, link: str) -> Processed | None:
+    """The saved result of this resume, or None."""
+    saved = store.load(phone, link)
+    if saved is None:
+        return None
+    try:
+        item = Processed(**saved)
+    except TypeError:
+        return None
+    store.reused.append(link)
+    return item
 
 
 def is_transient_download_failure(row: Mapping) -> bool:
@@ -2289,6 +2319,12 @@ def main() -> None:
             help="One per line: 'Category: Name1, Name2' or just 'Name' (category Other). "
                  "To keep them permanently, add them to dictionaries/technologies_master.json.",
         )
+        reuse_progress = st.checkbox(
+            "Continue from saved progress", value=True,
+            help="Resumes already read in an earlier run with the same settings are not read again, for example after "
+                 f"the tab was closed. Saved on this computer for {progress_store.KEEP_DAYS} days. Untick to read "
+                 "every resume again.",
+        )
         st.subheader("GitHub")
         scan_method = st.selectbox(
             "Repository scan method", ("api", "clone"),
@@ -2488,8 +2524,16 @@ def main() -> None:
 
         status = st.empty()
         gemini_counts: dict[str, int] = {}
+        store = None
+        st.session_state["reused_message"] = None
         try:
             if do_resume:
+                gemini_used = gemini_client if use_gemini else None
+                store = progress_store.ProgressStore(
+                    [progress_store.code_version(_here), run_tech, run_projects, engine, extra_text,
+                     sorted(parse_blocked_accounts(blocked_text)), getattr(gemini_used, "model", None)],
+                )
+                store.reuse = reuse_progress
                 items = run_batch(
                     entries, detector, workers,
                     progress_cb=show_progress,
@@ -2497,7 +2541,12 @@ def main() -> None:
                     extractor=extractor,
                     blocked_accounts=parse_blocked_accounts(blocked_text),
                     gemini=gemini_client if use_gemini else None,
+                    store=store,
                 )
+                if store.reused:
+                    st.session_state["reused_message"] = (
+                        f"{len(store.reused)} of {len(items)} resume(s) were already read in an earlier run and were "
+                        "reused. To read them again, untick 'Continue from saved progress' in the sidebar.")
                 # Gemini calls lost to a network drop are made again before moving on.
                 gemini_counts = retry_network_failures(
                     items,
@@ -2506,6 +2555,8 @@ def main() -> None:
                     on_status=status.caption,
                 )
                 status.empty()
+                for item in items:                    # including those Gemini answered on the re-try
+                    save_progress(store, item)
             else:
                 items = only_github
                 for item in items:
@@ -2591,6 +2642,8 @@ def main() -> None:
     m3.metric("Failed / partial", len(df) - ok)
     m4.metric("Wall time (s)", f"{st.session_state.get('elapsed', 0):.1f}")
 
+    if reused := st.session_state.get("reused_message"):
+        st.info(reused)
     if retried := st.session_state.get("retry_message"):
         getattr(st, retried[0])(retried[1])
     for level, text in github_summary_messages(*(st.session_state.get("github_summary") or ({}, None))):
