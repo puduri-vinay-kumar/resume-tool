@@ -1,6 +1,7 @@
 """Running resume analysis, GitHub analysis and ranking independently (no network)."""
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -141,6 +142,35 @@ app.render_map_step(st, pd.DataFrame([{"phone": "9000000001"}, {"phone": "900000
         table = at.dataframe[0].value
         self.assertEqual(list(table["competency_levels"]), ["Frontend L4 (Strong Hire)", ""])
         self.assertEqual(list(table["bucket"]), ["Bucket - A", ""])
+
+
+class PauseTests(unittest.TestCase):
+    def test_an_interrupted_run_starts_no_more_resumes(self):
+        read, release = [], threading.Event()
+
+        def download(url):
+            read.append(url)
+            if len(read) > 1:
+                release.wait(5)
+            return b"Asha\nSKILLS\nPython\n"
+
+        def paused(done, total):
+            release.set()
+            raise KeyboardInterrupt
+
+        entries = [("", f"https://example.com/{i}.txt") for i in range(6)]
+        with patch.object(app, "download", download), self.assertRaises(KeyboardInterrupt):
+            app.run_batch(entries, app.SectionDetector(), 1, progress_cb=paused)
+        self.assertLess(len(read), len(entries))
+
+    def test_an_unfinished_run_offers_to_resume(self):
+        at = AppTest.from_string("import app\napp.main()\n", default_timeout=120)
+        at.session_state["run_unfinished"] = True
+        at.session_state["run_done"] = (3, 10)
+        at.run()
+        self.assertEqual(list(at.exception), [])
+        self.assertIn("Resume", [b.label for b in at.button])
+        self.assertTrue(any("Paused after 3 of 10" in w.value for w in at.warning))
 
 
 class ResumeCategoryTests(unittest.TestCase):

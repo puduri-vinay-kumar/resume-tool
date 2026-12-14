@@ -99,6 +99,11 @@ resumes are reused and only the rest are read, also after the tool is updated. G
 quickly, from the repository cache. Untick *Continue from saved progress* to
 read everything again.
 
+**Pause and resume.** Press *Pause* during a run; it stops after the resumes
+being read at that moment (during GitHub analysis, after the current batch).
+Press *Resume* to continue. Clicking anything else on the page also pauses.
+If the app was closed, paste the same list and press *Run* instead.
+
 **Shortlist for a job.** Enter the must-have skills to rank every candidate for
 free and see the top N. Optionally, Gemini (`GEMINI_REVIEW_MODEL`, default
 `gemini-3.8-flash`) reads your top N, or more of them if you choose, and returns

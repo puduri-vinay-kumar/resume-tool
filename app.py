@@ -1182,12 +1182,16 @@ def run_batch(
     def run_pass(indexes: list[int], pass_workers: int, report: bool) -> None:
         with ThreadPoolExecutor(max_workers=max(1, pass_workers)) as pool:
             futures = {pool.submit(one, i): i for i in indexes}
-            for done, fut in enumerate(as_completed(futures), 1):
-                results[futures[fut]] = fut.result()
-                if on_item is not None:
-                    on_item(results[futures[fut]])
-                if report and progress_cb:
-                    progress_cb(done, len(entries))
+            try:
+                for done, fut in enumerate(as_completed(futures), 1):
+                    results[futures[fut]] = fut.result()
+                    if on_item is not None:
+                        on_item(results[futures[fut]])
+                    if report and progress_cb:
+                        progress_cb(done, len(entries))
+            except BaseException:       # the run was paused or abandoned: do not start the resumes still waiting
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
 
     run_pass(list(range(len(entries))), workers, report=True)
 
@@ -1399,6 +1403,7 @@ class GitHubPipeline:
         self._buffer: list[Processed] = []
         self._queue: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
+        self._cancelled = threading.Event()
         self._thread = threading.Thread(target=self._work, name="github-pipeline", daemon=True)
         self._thread.start()
 
@@ -1420,6 +1425,10 @@ class GitHubPipeline:
         """No more resumes are coming: hand over the last partial batch."""
         self._flush()
         self._queue.put(None)
+
+    def cancel(self) -> None:
+        """Start no more batches; the one being analysed finishes (and its repositories are cached)."""
+        self._cancelled.set()
 
     def wait(self, on_tick: Callable[["GitHubPipeline"], None] | None = None, interval: float = 0.25) -> None:
         while self._thread.is_alive():
@@ -1444,6 +1453,8 @@ class GitHubPipeline:
             batch = self._queue.get()
             if batch is None:
                 return
+            if self._cancelled.is_set():
+                continue
             try:
                 rate = github_enricher.total_rate_limit(self.credentials)
                 self.last_rate = rate
@@ -2449,7 +2460,18 @@ def main() -> None:
         only_github = render_github_input(st)
         st.write(f"**{len(only_github)}** candidate(s) queued for GitHub analysis")
 
-    if (do_resume or run_gh) and st.button("Run", type="primary", disabled=not (entries or only_github)):
+    # A run that did not reach its end was paused (or cut off by another click); the Run button then resumes it.
+    unfinished = (do_resume or run_gh) and st.session_state.get("run_unfinished", False)
+    paused_note = st.empty()
+    if unfinished:
+        done = st.session_state.get("run_done")
+        paused_note.warning(
+            ("Paused during the GitHub analysis. " if st.session_state.get("run_step") == "github" else
+             f"Paused after {done[0]} of {done[1]} resumes. " if done else "Paused. ")
+            + "Finished work is saved. Press Resume to continue.")
+    if (do_resume or run_gh) and st.button("Resume" if unfinished else "Run", type="primary", key="run_button",
+                                           disabled=not (entries or only_github)):
+        paused_note.empty()
         detector = SectionDetector()
         matcher, extractor, shared = None, None, None
         if do_resume and (run_tech or run_projects):
@@ -2460,6 +2482,10 @@ def main() -> None:
                 return
             matcher = shared if run_tech else None
             extractor = ProjectExtractor(shared) if run_projects else None
+        st.session_state.update(run_unfinished=True, run_done=None, run_step="resumes")
+        pause_slot = st.empty()
+        # any click reruns the page, which stops this run at its next progress update
+        pause_slot.button("Pause", key="pause_button", help="Stops after the resumes being read now.")
         bar = st.progress(0.0, text="Starting...")
         t0 = time.perf_counter()
         st.session_state["github_summary"] = None            # never show a previous run's outcome
@@ -2515,6 +2541,7 @@ def main() -> None:
         github_step = "Step 2 of 2: " if do_resume else ""
 
         def show_progress(done: int, total: int) -> None:    # main thread only: Streamlit is not thread-safe
+            st.session_state["run_done"] = (done, total)
             bar.progress(done / total, text=f"{step}{done}/{total} resumes read")
 
         status = st.empty()
@@ -2529,7 +2556,7 @@ def main() -> None:
                      getattr(gemini_used, "model", None)],
                     version=progress_store.code_version(_here),
                 )
-                store.reuse = reuse_progress
+                store.reuse = reuse_progress or bool(unfinished)       # resuming never starts over
                 items = run_batch(
                     entries, detector, workers,
                     progress_cb=show_progress,
@@ -2578,7 +2605,12 @@ def main() -> None:
                     done, total = pipe.repo_progress
                     gbar.progress(done / total if total else 0.0, text=f"{github_step}{pipe.status_text()}")
 
-                pipeline.wait(tick)
+                st.session_state["run_step"] = "github"
+                try:
+                    pipeline.wait(tick)
+                except BaseException:
+                    pipeline.cancel()
+                    raise
                 gbar.empty()
                 finish_without_link(items)
                 for message in pipeline.warnings:
@@ -2621,6 +2653,8 @@ def main() -> None:
         st.session_state.pop("ranking_config", None)
         st.session_state["include_raw"] = include_raw
         st.session_state["elapsed"] = time.perf_counter() - t0
+        st.session_state["run_unfinished"] = False
+        pause_slot.empty()
 
     items = st.session_state.get("items")
     if not items:
