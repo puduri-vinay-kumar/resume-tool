@@ -67,7 +67,8 @@ class StepTests(unittest.TestCase):
         # progress saved by a test run must not be the user's, nor carry over between tests
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        env = patch.dict(os.environ, {"RESUME_PROGRESS_DIR": folder.name})
+        self.outputs = os.path.join(folder.name, "outputs")
+        env = patch.dict(os.environ, {"RESUME_PROGRESS_DIR": folder.name, "RESUME_OUTPUT_DIR": self.outputs})
         env.start()
         self.addCleanup(env.stop)
 
@@ -91,6 +92,24 @@ class StepTests(unittest.TestCase):
         run_button(at).click().run()
         self.assertFalse(at.exception)
         self.assertEqual(events(), ["resume", "github ravikumar-dev42"])
+
+    def test_each_run_saves_its_results(self):
+        at = open_app()
+        self.paste_resume(at)
+        run_button(at).click().run()
+        self.assertEqual(sorted(os.path.splitext(f)[1] for f in os.listdir(self.outputs)), [".csv", ".xlsx"])
+        saved = next(f for f in os.listdir(self.outputs) if f.endswith(".csv"))
+        frame = pd.read_csv(os.path.join(self.outputs, saved), dtype=str)
+        self.assertEqual(list(frame["phone"]), ["9876501234"])
+
+    def test_skipping_github_reads_the_resumes_without_it(self):
+        at = open_app()
+        self.paste_resume(at)
+        at.session_state["auto_run"] = True                 # what the skip button sets while resumes are read
+        tick(at, "GitHub analysis").uncheck().run()
+        self.assertFalse(at.exception)
+        self.assertEqual(events(), ["resume"])
+        self.assertEqual(len(at.session_state["items"]), 1)
 
     def test_github_alone_from_pasted_links(self):
         at = open_app()

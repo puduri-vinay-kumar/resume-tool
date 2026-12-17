@@ -14,6 +14,7 @@
 logs/
 sample_resumes/
 output_full.json
+outputs/
 tech-cache*
 .venv/
 venv/

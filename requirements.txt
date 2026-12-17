@@ -2,7 +2,7 @@
 # Nothing here is needed to run them or their tests:  python -m unittest discover -s tests
 
 # --- test harness: streamlit run app.py ---
-streamlit>=1.30
+streamlit>=1.43
 pandas>=2.0
 requests>=2.31          # also used by analyzer.py / resume.py (GitHub API, resume download)
 pymupdf>=1.24          # fast PDF text + links in one pass (AGPL licence); without it pdfplumber/pypdf are used

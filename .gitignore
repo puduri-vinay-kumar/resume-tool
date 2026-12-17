@@ -41,6 +41,7 @@ Thumbs.db
 # Spreadsheet / JSON exports contain phone numbers
 *.xlsx
 output_full.json
+outputs/
 
 # keys placed in the tool folder before setup moves them
 secrets.toml

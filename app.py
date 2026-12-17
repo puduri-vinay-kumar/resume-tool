@@ -1791,7 +1791,7 @@ def github_summary_messages(
 
 
 def to_dataframe(items: list[Processed], include_raw_text: bool = False) -> pd.DataFrame:
-    df = pd.DataFrame([p.row for p in items], columns=ALL_COLUMNS)
+    df = pd.DataFrame([dict(p.row) for p in items], columns=ALL_COLUMNS)    # copies: the GitHub thread may be writing
     if include_raw_text:
         df["raw_text"] = [p.text for p in items]
     return df
@@ -1863,6 +1863,56 @@ def output_xlsx_bytes(df: pd.DataFrame, include_diagnostics: bool = False) -> by
     """output.xlsx: the same columns as output.csv, with formatting (styled frozen header, column widths,
     wrapped text, phone numbers stored as text). Needs ``xlsxwriter``; raises ImportError without it."""
     return xlsx_export.dataframe_to_xlsx(df, output_columns(df, include_diagnostics))
+
+
+def output_folder() -> Path:
+    """Where every run's results are saved (``RESUME_OUTPUT_DIR``, else ``outputs`` in the tool's folder)."""
+    return Path(os.environ.get("RESUME_OUTPUT_DIR") or _here / "outputs")
+
+
+def save_output(name: str, data: bytes) -> Path | None:
+    """Write one results file; None when it cannot be written (for example while it is open in Excel)."""
+    path = output_folder() / name
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
+    except OSError:
+        return None
+    return path
+
+
+class LiveResults:
+    """The results so far, shown, downloadable and saved while a run is still going.
+
+    Redrawn at most every ``interval`` seconds (longer for a large table). Downloading does not interrupt the run.
+    Main thread only.
+    """
+
+    def __init__(self, st, name: str, include_diag: bool, excel_phone: bool, interval: float = 5.0) -> None:
+        self.st, self.name, self.interval = st, name, interval
+        self.include_diag, self.excel_phone = include_diag, excel_phone
+        self.slot = st.empty()
+        self.due = 0.0
+        self.drawn = 0
+
+    def update(self, items: list[Processed], note: str, force: bool = False) -> None:
+        started = time.monotonic()
+        if not items or (not force and started < self.due):
+            return
+        df = to_dataframe(items)
+        data = output_csv_bytes(df, self.include_diag, self.excel_phone)
+        saved = save_output(f"{self.name}.csv", data)
+        self.drawn += 1
+        with self.slot.container():
+            self.st.caption(f"{note}. " + (f"Saved to `{saved}`." if saved else "The results file could not be saved."))
+            self.st.download_button(f"Download the {len(items)} result(s) ready now (.csv)", data,
+                                    file_name=f"{self.name}_partial.csv", mime="text/csv",
+                                    key=f"live_{self.drawn}", on_click="ignore")
+            self.st.dataframe(sheet_cells.fit_frame(df, output_columns(df, self.include_diag)).astype(str),
+                              hide_index=True)
+        self.due = time.monotonic() + max(self.interval, 20 * (time.monotonic() - started))
 
 
 def render_candidate_ranking(st, df: pd.DataFrame, include_diag: bool, excel_phone: bool) -> pd.DataFrame | None:
@@ -1967,11 +2017,11 @@ def render_candidate_ranking(st, df: pd.DataFrame, include_diag: bool, excel_pho
                 st.write(detail if detail else "Unavailable")
             st.caption(f"GitHub evidence quality: {row['github_evidence_quality']}; repository authorship is not inferred.")
     st.download_button("Download filtered ranking CSV", output_csv_bytes(filtered, include_diag, excel_phone),
-                       file_name="candidate_ranking.csv", mime="text/csv")
+                       file_name="candidate_ranking.csv", mime="text/csv", on_click="ignore")
     try:
         st.download_button("Download filtered ranking XLSX", output_xlsx_bytes(filtered, include_diag),
                            file_name="candidate_ranking.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", on_click="ignore")
     except ImportError:
         pass
     return ranked
@@ -2050,12 +2100,12 @@ def render_map_step(st, current: pd.DataFrame | None) -> None:
     shown = [phone, *assessment_sheet.COLUMNS, *(c for c in ("resume_link",) if c in mapped.columns and c != phone)]
     st.dataframe(mapped[shown].astype(str), hide_index=True)
     st.download_button("Download with placement data (.csv)", table_csv_bytes(mapped, list(mapped.columns)),
-                       file_name="mapped.csv", mime="text/csv", key="map_csv")
+                       file_name="mapped.csv", mime="text/csv", key="map_csv", on_click="ignore")
     try:
         st.download_button("Download with placement data (.xlsx)",
                            xlsx_export.dataframe_to_xlsx(sheet_cells.fit_frame(mapped, list(mapped.columns))),
                            file_name="mapped.xlsx", key="map_xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", on_click="ignore")
     except ImportError:
         pass
 
@@ -2115,10 +2165,10 @@ def render_jd_ranking(st, df: pd.DataFrame, key: str, with_placement: bool = Fal
     ranked = pd.DataFrame(results[:top_n], columns=columns)
     st.dataframe(ranked, hide_index=True)
     st.download_button(f"Download top {top_n} (.csv)", table_csv_bytes(ranked, columns),
-                       file_name="jd_ranking.csv", mime="text/csv", key=f"{key}_csv")
+                       file_name="jd_ranking.csv", mime="text/csv", key=f"{key}_csv", on_click="ignore")
     try:
         st.download_button(f"Download top {top_n} (.xlsx)", xlsx_export.dataframe_to_xlsx(ranked), file_name="jd_ranking.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=f"{key}_xlsx")
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=f"{key}_xlsx", on_click="ignore")
     except ImportError:
         pass
     job = st.session_state.get(jd_key, "").strip() or (
@@ -2230,11 +2280,11 @@ def render_gemini_review(st, df: pd.DataFrame, results: list[dict], job: str, ke
                "position from skill matching.")
     st.dataframe(table.astype(str), hide_index=True)
     st.download_button("Download shortlist (.csv)", table_csv_bytes(table, columns),
-                       file_name="shortlist.csv", mime="text/csv", key=f"{key}_review_csv")
+                       file_name="shortlist.csv", mime="text/csv", key=f"{key}_review_csv", on_click="ignore")
     try:
         st.download_button("Download shortlist (.xlsx)", xlsx_export.dataframe_to_xlsx(table), file_name="shortlist.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                           key=f"{key}_review_xlsx")
+                           key=f"{key}_review_xlsx", on_click="ignore")
     except ImportError:
         pass
 
@@ -2293,7 +2343,8 @@ def main() -> None:
     st.write("**What do you want to do?**")
     c1, c2, c3, c4 = st.columns(4)
     do_resume = c1.checkbox("Resume analysis", value=True, key="do_resume")
-    run_gh = c2.checkbox("GitHub analysis", value=True, key="do_github")
+    st.session_state.setdefault("do_github", True)          # not value=: the skip button changes it
+    run_gh = c2.checkbox("GitHub analysis", key="do_github")
     do_rank = c3.checkbox("Rank candidates", value=False, key="do_rank")
     do_map = c4.checkbox("Map placement data", value=False, key="do_map",
                          help="Optional: adds competency levels, TR status, bucket and coding exam score from the placement "
@@ -2468,9 +2519,11 @@ def main() -> None:
         paused_note.warning(
             ("Paused during the GitHub analysis. " if st.session_state.get("run_step") == "github" else
              f"Paused after {done[0]} of {done[1]} resumes. " if done else "Paused. ")
-            + "Finished work is saved. Press Resume to continue.")
-    if (do_resume or run_gh) and st.button("Resume" if unfinished else "Run", type="primary", key="run_button",
-                                           disabled=not (entries or only_github)):
+            + "Finished work is saved, and the results so far are below. Press Resume to continue.")
+    auto_run = st.session_state.pop("auto_run", False)       # set by the skip button: carry on without GitHub
+    clicked = (do_resume or run_gh) and st.button("Resume" if unfinished else "Run", type="primary",
+                                                  key="run_button", disabled=not (entries or only_github))
+    if clicked or (auto_run and (entries or only_github)):
         paused_note.empty()
         detector = SectionDetector()
         matcher, extractor, shared = None, None, None
@@ -2482,10 +2535,28 @@ def main() -> None:
                 return
             matcher = shared if run_tech else None
             extractor = ProjectExtractor(shared) if run_projects else None
+        if not unfinished:                                   # a resumed run keeps its file and results
+            st.session_state["run_name"] = time.strftime("results_%Y-%m-%d_%H-%M-%S")
+            st.session_state["items"] = []
         st.session_state.update(run_unfinished=True, run_done=None, run_step="resumes")
         pause_slot = st.empty()
         # any click reruns the page, which stops this run at its next progress update
         pause_slot.button("Pause", key="pause_button", help="Stops after the resumes being read now.")
+        skip_slot = st.empty()
+
+        def skip_github() -> None:                           # runs before the next rerun draws the page
+            st.session_state["do_github"] = False
+            if st.session_state.get("run_step") != "github":
+                st.session_state["auto_run"] = True          # the resumes are still being read: go on with those
+                return
+            done_items = st.session_state.get("items") or []
+            mark_github_skipped([p for p in done_items if p.github is None], "GitHub analysis stopped by the user")
+            finish_without_link(done_items)
+            st.session_state["run_unfinished"] = False
+
+        if do_resume and run_gh:
+            skip_slot.button("Skip GitHub analysis", key="skip_github_button", on_click=skip_github,
+                             help="Keeps the resume results and drops the GitHub step.")
         bar = st.progress(0.0, text="Starting...")
         t0 = time.perf_counter()
         st.session_state["github_summary"] = None            # never show a previous run's outcome
@@ -2540,9 +2611,19 @@ def main() -> None:
         step = "Step 1 of 2: " if pipeline is not None else ""
         github_step = "Step 2 of 2: " if do_resume else ""
 
+        live = LiveResults(st, st.session_state["run_name"], include_diag, excel_phone)
+        order = {entry: i for i, entry in enumerate(entries)}
+        finished: dict[tuple[str, str], Processed] = {}
+
+        def keep(item: Processed) -> None:
+            finished[(item.row["phone"], item.row["resume_link"])] = item
+
         def show_progress(done: int, total: int) -> None:    # main thread only: Streamlit is not thread-safe
             st.session_state["run_done"] = (done, total)
             bar.progress(done / total, text=f"{step}{done}/{total} resumes read")
+            ready = [finished[key] for key in sorted(finished, key=lambda k: order.get(k, len(order)))]
+            st.session_state.update(items=ready, include_raw=include_raw, elapsed=time.perf_counter() - t0)
+            live.update(ready, f"{done} of {total} resumes read", force=done == total)
 
         status = st.empty()
         gemini_counts: dict[str, int] = {}
@@ -2565,7 +2646,9 @@ def main() -> None:
                     blocked_accounts=parse_blocked_accounts(blocked_text),
                     gemini=gemini_client if use_gemini else None,
                     store=store,
+                    on_item=keep,
                 )
+                st.session_state["items"] = items
                 if store.reused:
                     st.session_state["reused_message"] = (
                         f"{len(store.reused)} of {len(items)} resume(s) were already read in an earlier run and were "
@@ -2586,6 +2669,7 @@ def main() -> None:
                 items = only_github
                 for item in items:
                     item.github = None                 # a result from an earlier run is replaced
+                st.session_state.update(items=items, include_raw=include_raw)
             if pipeline is not None:
                 for item in items:
                     pipeline.add(item)
@@ -2604,6 +2688,8 @@ def main() -> None:
                 def tick(pipe: GitHubPipeline) -> None:
                     done, total = pipe.repo_progress
                     gbar.progress(done / total if total else 0.0, text=f"{github_step}{pipe.status_text()}")
+                    st.session_state["elapsed"] = time.perf_counter() - t0
+                    live.update(items, pipe.status_text())
 
                 st.session_state["run_step"] = "github"
                 try:
@@ -2655,6 +2741,8 @@ def main() -> None:
         st.session_state["elapsed"] = time.perf_counter() - t0
         st.session_state["run_unfinished"] = False
         pause_slot.empty()
+        skip_slot.empty()
+        live.slot.empty()                                    # the full results follow
 
     items = st.session_state.get("items")
     if not items:
@@ -2667,6 +2755,15 @@ def main() -> None:
         return
 
     df = to_dataframe(items, st.session_state.get("include_raw", False))
+    if name := st.session_state.get("run_name"):
+        # Saved on every redraw, so a paused run's file holds everything that is on screen.
+        saved = save_output(f"{name}.csv", output_csv_bytes(df, include_diag, excel_phone))
+        try:
+            save_output(f"{name}.xlsx", output_xlsx_bytes(df, include_diag))
+        except ImportError:
+            pass
+        if saved:
+            st.success(f"Results saved to `{saved}` (and .xlsx).")
     ok = int((df["status"] == "ok").sum())
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Processed", len(df))
@@ -2711,8 +2808,7 @@ def main() -> None:
 
     st.download_button(
         "Download .csv (data only)", data=output_csv_bytes(df, include_diag, excel_phone), file_name="output.csv",
-        mime="text/csv",
-    )
+        mime="text/csv", on_click="ignore")
     try:
         xlsx_data: bytes | None = output_xlsx_bytes(df, include_diag)
     except ImportError:
@@ -2721,8 +2817,7 @@ def main() -> None:
     if xlsx_data is not None:
         st.download_button(
             "Download .xlsx (recommended for Google Sheets)", data=xlsx_data, file_name="output.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary",
-        )
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary", on_click="ignore")
     st.caption("CSV is data-only: it cannot retain column widths, wrapping, or header styles. For Google Sheets, "
                "use the XLSX download and File > Import > Upload. If importing CSV, untick 'Convert text to numbers, "
                "dates and formulas' to preserve phone numbers with leading zeros.")
@@ -2730,8 +2825,7 @@ def main() -> None:
     st.download_button(
         "Download full data (.json, nothing shortened)",
         data=df[csv_cols].to_json(orient="records", force_ascii=False, indent=1).encode("utf-8"),
-        file_name="output_full.json", mime="application/json",
-    )
+        file_name="output_full.json", mime="application/json", on_click="ignore")
     st.caption(f"Spreadsheet cells hold at most {sheet_cells.MAX_CELL_CHARS:,} characters. The CSV / XLSX keep the "
                "strongest GitHub evidence entries of a longer cell and say how many were left out; the JSON "
                "download has everything.")

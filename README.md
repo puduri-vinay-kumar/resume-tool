@@ -104,6 +104,12 @@ being read at that moment (during GitHub analysis, after the current batch).
 Press *Resume* to continue. Clicking anything else on the page also pauses.
 If the app was closed, paste the same list and press *Run* instead.
 
+**Results while it runs.** The rows finished so far are shown during a run and
+can be downloaded without stopping it. Every run is also saved to `outputs/` in
+the tool's folder as `results_<date>_<time>.csv` (and `.xlsx` once the run ends or
+pauses). These files hold phone numbers and are never deleted automatically.
+*Skip GitHub analysis* drops that step mid-run and keeps the resume results.
+
 **Shortlist for a job.** Enter the must-have skills to rank every candidate for
 free and see the top N. Optionally, Gemini (`GEMINI_REVIEW_MODEL`, default
 `gemini-3.8-flash`) reads your top N, or more of them if you choose, and returns
