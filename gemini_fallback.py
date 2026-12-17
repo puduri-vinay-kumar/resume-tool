@@ -13,7 +13,7 @@ When it is on, Gemini is used for two things:
 
 Configuration: ``GEMINI_API_KEY`` (environment, ``.env`` or Streamlit secrets), optional ``GEMINI_MODEL``,
 ``GEMINI_REVIEW_MODEL`` (candidate review) and
-``GEMINI_MAX_CALLS`` (spend cap, default 500; resumes past the cap keep the rule-based projects). Uses the REST API
+``GEMINI_MAX_CALLS`` (spend cap, default 2000; resumes past the cap keep the rule-based projects). Uses the REST API
 through ``requests`` (no SDK). The key is never logged. Use a paid-tier key: free-tier requests may be used to improve
 Google's products.
 
@@ -61,7 +61,7 @@ class GeminiClient:
             raise GeminiError("empty API key")
         self._key = api_key.strip()
         self.model = model or os.environ.get("GEMINI_MODEL") or DEFAULT_MODEL
-        self.max_calls = max_calls if max_calls is not None else int(os.environ.get("GEMINI_MAX_CALLS", 500))
+        self.max_calls = max_calls if max_calls is not None else int(os.environ.get("GEMINI_MAX_CALLS", 2000))
         self.timeout = timeout
         self.calls = 0
         self._lock = threading.Lock()
